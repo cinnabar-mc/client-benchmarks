@@ -1,3 +1,4 @@
+# Seed and 101×101 generation method from SteelMC, https://steelmc.dev/reference/benchmarks/
 seed = 8500081009970950196
 parity_chunks = 7500
 gen_101 = 10201

@@ -61,6 +61,19 @@ impl Bundle {
     /// Never extract paths or trust a submitted score.
     pub fn open(path: &Path) -> Result<Self> {
         let mut archive = ZipArchive::new(File::open(path)?)?;
+        // One manifest and at most three Cinnabar visits per scene or flight speed.
+        let cases: usize = SUITE
+            .scenes
+            .iter()
+            .map(|s| {
+                if s.rail().flight {
+                    SUITE.flight_speeds.len()
+                } else {
+                    1
+                }
+            })
+            .sum();
+        ensure!(archive.len() <= 1 + 3 * cases, "too many bundle members");
         let data = read_limited(archive.by_name(MANIFEST)?, MANIFEST_LIMIT)?;
         let manifest: Manifest = serde_json::from_slice(&data)
             .map_err(|_| anyhow::anyhow!("invalid manifest schema"))?;

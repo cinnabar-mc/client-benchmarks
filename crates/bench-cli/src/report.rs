@@ -38,7 +38,7 @@ pub fn html(b: &Bundle) -> anyhow::Result<String> {
     };
     write!(
         out,
-        "<h1>{gpu} <span>· {os}</span></h1><p>{cpu} · {} GiB · {} Hz · {} × {} · {} · Custom</p>
+        "<h1>{gpu} <span>· {os}</span></h1><p>{cpu} · {} GiB · {} Hz · {} × {} · {} · Custom (self-reported, not verified)</p>
         <p>{} visits · {order} · {} s per visit · Unastar {} · NetherNet</p>",
         h.ram_gib,
         h.refresh_hz,
@@ -159,13 +159,19 @@ pub fn html(b: &Bundle) -> anyhow::Result<String> {
             a.hitches_per_minute
         )?;
     }
-    out.push_str("</tbody></table></div><h2>Visit log</h2><div class=scroll><table><thead><tr><th>Visit<th>Outcome<th>Checks<th>Avg FPS<th>Join ms<th>RD<th>Actors<th>Tags<th>Items<th>Particles</thead><tbody>");
+    out.push_str("</tbody></table></div><h2>Visit log</h2><div class=scroll><table><thead><tr><th>Visit<th>Outcome<th>Checks<th>Avg FPS<th>Join ms<th>RD<th>Actors<th>Tags<th>Items<th>Particles<th>Dropped<th>PresentMode<th>SyncInterval<th>FrameType tracked</thead><tbody>");
     for (v, raw) in r.visits.iter().zip(&m.visits) {
         let issues = v
             .gate
             .issues
             .iter()
-            .map(|issue| format!("{issue:?}"))
+            .map(|issue| {
+                if *issue == Issue::SyncInterval {
+                    "Positive SyncInterval with VSync off (possible driver override)".into()
+                } else {
+                    format!("{issue:?}")
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         write!(
@@ -185,18 +191,55 @@ pub fn html(b: &Bundle) -> anyhow::Result<String> {
                 .map_or("—".into(), |a| format!("{:.1}", a.avg_fps)),
             display(raw.observation.join_ms)
         )?;
+        write!(
+            out,
+            "<td>{}",
+            raw.observation
+                .settings
+                .map_or("—".into(), |s| s.granted_chunks.to_string())
+        )?;
         if let Some(c) = raw.observation.census {
             write!(
                 out,
-                "<td>{}<td>{}<td>{}<td>{}<td>{}",
-                raw.slot.scene.rail().render_distance,
-                c.visible_actors,
-                c.visible_nametags,
-                c.visible_items,
-                c.visible_particles
+                "<td>{}<td>{}<td>{}<td>{}",
+                c.visible_actors, c.visible_nametags, c.visible_items, c.visible_particles
             )?;
         } else {
-            out.push_str("<td colspan=5>Missing census");
+            out.push_str("<td colspan=4>Missing census");
+        }
+        if let Some(pm) = &v.presentmon {
+            let modes = pm
+                .modes
+                .iter()
+                .map(|mode| {
+                    serde_json::to_value(mode)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let intervals = pm
+                .sync_intervals
+                .iter()
+                .map(i8::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(
+                out,
+                "<td>{}<td>{}<td>{}<td>{}",
+                v.dropped_pct.map_or("—".into(), |p| format!("{p:.2}%")),
+                if modes.is_empty() { "—" } else { &modes },
+                if intervals.is_empty() {
+                    "—"
+                } else {
+                    &intervals
+                },
+                if pm.frame_type_tracked { "Yes" } else { "No" }
+            )?;
+        } else {
+            out.push_str("<td colspan=4>—");
         }
     }
     write!(
@@ -223,18 +266,15 @@ fn diagnostic(out: &mut String, slot: Slot, d: &DiagnosticStageReport) -> std::f
         .max_by(|a, b| a.1.median_ms.total_cmp(&b.1.median_ms));
     write!(
         out,
-        "<details><summary>Visit {:02} · {}",
+        "<details id=diagnostic-{}><summary>Visit {:02} · {}",
+        slot.number,
         slot.number,
         slot.scene.name().replace('_', " ")
     )?;
     if let Some((name, t)) = longest {
         write!(out, " · {name} {:.2} ms median", t.median_ms)?;
     }
-    write!(
-        out,
-        "</summary><div class=scroll id=diagnostic-{}><table><thead><tr><th>Lane<th>Median ms<th>p99 ms</thead><tbody>",
-        slot.number
-    )?;
+    out.push_str("</summary><div class=scroll><table><thead><tr><th>Lane<th>Median ms<th>p99 ms</thead><tbody>");
     for (name, timing) in lanes {
         if let Some(t) = timing {
             write!(
@@ -304,7 +344,7 @@ fn specialty_tables(out: &mut String, r: &Reduction) -> std::fmt::Result {
         out.push_str("</tbody></table></div>");
     }
     if !r.flights.is_empty() {
-        out.push_str("<h2>Chunk loading</h2><p>Highest speed sustaining at least 99% of the visible disc and p99 visibility within 1 s. Server capacity must reach twice the demand.</p>");
+        out.push_str("<h2>Chunk loading</h2><p>Highest consecutive speed sustaining at least 99% of the visible disc and p99 visibility within 1 s. Server capacity must reach twice the demand.</p>");
         for ladder in &r.flights {
             write!(
                 out,
@@ -320,16 +360,20 @@ fn specialty_tables(out: &mut String, r: &Reduction) -> std::fmt::Result {
                 out.push_str("No qualifying speed");
             }
             out.push_str("</summary><div class=scroll><table><thead><tr><th>Blocks/s<th>Demand/s<th>Visible/s<th>Complete<th>p99 visible ms<th>p99 frame ms<th>Hitches<th>Status</thead><tbody>");
+            let mut blocked = false;
             for step in &ladder.steps {
-                let status = if step.server_limited {
-                    "Server limited"
-                } else if step.frames.is_none() {
+                let status = if step.frames.is_none() {
                     "Withheld"
+                } else if step.server_limited {
+                    "Server limited"
+                } else if blocked {
+                    "Lower speed failed"
                 } else if step.sustainable {
                     "Sustained"
                 } else {
                     "Below target"
                 };
+                blocked |= !step.sustainable;
                 write!(
                     out,
                     "<tr><td>{}<td>{}<td>{}<td>{}<td>{}<td>{}<td>{}<td>{status}",
@@ -349,4 +393,20 @@ fn specialty_tables(out: &mut String, r: &Reduction) -> std::fmt::Result {
         }
     }
     Ok(())
+}
+
+#[test]
+fn missing_flight_capture_displays_withheld() {
+    let mut b = crate::demo::build().unwrap();
+    let visit = b
+        .manifest
+        .visits
+        .iter_mut()
+        .find(|v| v.slot.speed_bps.is_some())
+        .unwrap();
+    visit.frames = None;
+    visit.presentmon = None;
+    visit.observation = Observation::default();
+    let html = html(&b).unwrap();
+    assert_eq!(html.matches("<td>Withheld").count(), 2);
 }

@@ -128,8 +128,6 @@ pub enum Stage {
     GpuShaderpackDeferred,
     GpuShaderpackTranslucent,
     GpuShaderpackComposite,
-    Opaque,
-    Transparent,
 }
 
 impl Stage {

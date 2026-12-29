@@ -1,7 +1,24 @@
 use bench_schema::*;
 
 fn result(case: ServerCase) -> ServerBenchmarkResult {
+    let bds = case == ServerCase::GenBds;
     ServerBenchmarkResult {
+        implementation: if bds {
+            ServerImplementation::Bds
+        } else {
+            ServerImplementation::Unastar
+        },
+        revision: if bds {
+            SUITE.bedrock_version.clone()
+        } else {
+            SUITE.server_revision.clone()
+        },
+        hardware: ServerHardware {
+            os: Platform::Linux,
+            cpu: Cpu::Other,
+            logical_cpus: 8,
+            ram_gib: 32,
+        },
         case,
         seed: SERVER_SUITE.seed,
         wall_ms: 2_000,
@@ -85,5 +102,43 @@ fn tnt_requires_the_entire_cube_and_clear_time() {
     assert!(sample.reduce().is_err());
     sample.tnt.as_mut().unwrap().leftover_tnt = 1;
     sample.worst_tick_ms = None;
+    assert!(sample.reduce().is_err());
+}
+
+#[test]
+fn tick_workloads_need_measured_tick_time() {
+    for case in [ServerCase::Mobs, ServerCase::Spread100] {
+        let mut s = result(case);
+        if case == ServerCase::Mobs {
+            s.mobs = Some(500);
+        } else {
+            s.players = Some(100);
+        }
+        for tick in [None, Some(0)] {
+            s.worst_tick_ms = tick;
+            assert!(s.reduce().is_err());
+        }
+    }
+}
+#[test]
+fn server_evidence_requires_implementation_revision_and_hardware() {
+    let mut sample = result(ServerCase::StreamStored);
+    sample.chunks = Some(42);
+    for field in ["implementation", "revision", "hardware"] {
+        let mut v = serde_json::to_value(&sample).unwrap();
+        v.as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<ServerBenchmarkResult>(v).is_err());
+    }
+}
+
+#[test]
+fn server_hardware_and_revisions_are_constrained() {
+    let mut sample = result(ServerCase::Mobs);
+    sample.mobs = Some(1000);
+    assert_eq!(sample.reduce().unwrap().worst_tick_ms, Some(81));
+    sample.hardware.logical_cpus = 0;
+    assert!(sample.reduce().is_err());
+    sample.hardware.logical_cpus = 8;
+    sample.revision = "/Users/private".into();
     assert!(sample.reduce().is_err());
 }

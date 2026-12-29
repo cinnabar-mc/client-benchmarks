@@ -112,7 +112,7 @@ pub fn compare(left: &[f64], right: &[f64]) -> Validation<Comparison> {
     let faster = x.max(y);
     let slower = x.min(y);
     let lead_percent = (faster - slower) * 100. / slower;
-    let verdict = if faster < 1.03 * slower {
+    let verdict = if faster / slower < 1.03 {
         Verdict::Tie
     } else if a[0] > b[b.len() - 1] {
         Verdict::Win

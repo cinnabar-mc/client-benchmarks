@@ -34,6 +34,7 @@ pub enum Issue {
     GeneratedFrames,
     Unfocused,
     MissingFrameFlags,
+    SyncInterval,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -156,6 +157,8 @@ pub struct VisitResult {
     pub slot: Slot,
     pub gate: ParityGateResult,
     pub metrics: Option<Metrics>,
+    pub presentmon: Option<PresentMonMetadata>,
+    pub dropped_pct: Option<f64>,
     pub observation: Observation,
 }
 #[derive(Debug, Serialize)]
@@ -196,6 +199,17 @@ impl Manifest {
         if slots.into_iter().ne(self.visits.iter().map(|v| v.slot)) {
             return Err("visit list does not match schedule");
         }
+        for v in &self.visits {
+            if let Some(pm) = &v.presentmon
+                && (self.plan.collector != Collector::Presentmon
+                    || v.frames
+                        .as_ref()
+                        .is_none_or(|t| pm.dropped.is_some_and(|n| n as usize > t.as_ms().len()))
+                    || pm.sync_intervals.iter().any(|n| !(-1..=4).contains(n)))
+            {
+                return Err("invalid PresentMon metadata");
+            }
+        }
         Ok(())
     }
 
@@ -207,20 +221,12 @@ impl Manifest {
         let observation = visit.observation.clone();
         let rail = slot.scene.rail();
         let wall = observation.wall_ms.unwrap_or(0);
-        let capacity = slot
-            .speed_bps
-            .map(|speed| {
-                (demanded_columns_per_sec(rail.render_distance, speed) * f64::from(wall) / 1000.)
-                    .ceil()
-            })
-            .unwrap_or(0.);
-        if rail.flight != observation.flight.is_some()
-            || observation.flight.is_some_and(|f| {
-                f.min_complete_bp > 10000
-                    || f.visible_columns == 0
-                    || f64::from(f.visible_columns) > capacity
-            })
-        {
+        let valid_flight = match (slot.speed_bps, observation.flight) {
+            (Some(speed), Some(f)) => f.plausible(rail.render_distance, speed, wall),
+            (None, None) => true,
+            _ => false,
+        };
+        if !valid_flight {
             gate.invalidate(Issue::FlightEvidence);
         }
         let join = visit.observation.join_ms;
@@ -239,10 +245,27 @@ impl Manifest {
                 slot,
                 gate,
                 metrics: None,
+                presentmon: None,
+                dropped_pct: None,
                 observation,
             };
         };
         let ms = trace.as_ms();
+        let presentmon = visit.presentmon.clone();
+        let dropped_pct = presentmon
+            .as_ref()
+            .and_then(|p| p.dropped)
+            .map(|d| 100. * f64::from(d) / ms.len() as f64);
+        if presentmon
+            .as_ref()
+            .is_some_and(|p| p.sync_intervals.iter().any(|&n| n > 0))
+            && observation.settings.is_some_and(|s| !s.vsync)
+        {
+            gate.issues.push(Issue::SyncInterval);
+            if gate.outcome == RunOutcome::Valid {
+                gate.outcome = RunOutcome::Unmatched;
+            }
+        }
         if ms.iter().all(|&t| t == ms[0]) {
             gate.invalidate(Issue::Flatline);
         }
@@ -263,6 +286,8 @@ impl Manifest {
             slot,
             gate,
             metrics: Some(trace.metrics()),
+            presentmon,
+            dropped_pct,
             observation,
         }
     }

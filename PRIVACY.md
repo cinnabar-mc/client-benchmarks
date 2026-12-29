@@ -7,7 +7,7 @@ Keep the plan directory private. Raw CSVs, logs, screenshots, clipboard reports,
 | Retained | Excluded |
 | --- | --- |
 | OS, closed CPU/GPU model lists or `other`, RAM GiB, refresh Hz | Names, hostnames, hardware serials and free-form device strings |
-| Fixed suite pin, profile, client labels, ordered visits, frame intervals, settings and optical counts | User paths, process IDs, application names, addresses supplied by users, screenshots, chats and account IDs |
+| Fixed suite pin, profile, client labels, ordered visits, frame intervals, settings, optical counts, dropped counts, known present modes, frame type coverage and sync intervals | User paths, process IDs, application names, addresses supplied by users, screenshots, chats and account IDs |
 | Optional recognized timing lanes, stages, present mode, hitches and numeric counters | Raw performance text, arbitrary stage names, client FPS and clipboard contents |
 
 Cinnabar diagnostics are opt-in. Copy the existing report after the collector stops. Only `run --diagnostics` reads `performance.txt`. A successful import writes `diagnostics/<visit>/cinnabar_perf_report.json`. The parser drops unrecognized prose and rejects unknown structured fields. Chunks and UI draws remain absent unless a structured report supplies measured counts. The rolling client window can differ from the external window.

@@ -204,8 +204,8 @@ pub fn import(root: &Path, attach: bool) -> Result<Bundle> {
     for slot in plan.schedule().map_err(anyhow::Error::msg)? {
         let dir = root.join(slot.id());
         let path = dir.join(capture_file(plan.collector));
-        let (frames, observation) = if path.try_exists()? {
-            let frames =
+        let (frames, presentmon, observation) = if path.try_exists()? {
+            let captured =
                 capture::parse(plan.collector, File::open(path)?).with_context(|| slot.id())?;
             let obs = read_json(&dir.join("observation.json")).with_context(|| slot.id())?;
             if attach
@@ -215,13 +215,14 @@ pub fn import(root: &Path, attach: bool) -> Result<Bundle> {
             {
                 diagnostics.insert(slot.number, report);
             }
-            (Some(frames), obs)
+            (Some(captured.frames), captured.presentmon, obs)
         } else {
-            (None, Observation::default())
+            (None, None, Observation::default())
         };
         visits.push(Visit {
             slot,
             frames,
+            presentmon,
             observation,
         });
     }
@@ -243,7 +244,30 @@ pub fn import(root: &Path, attach: bool) -> Result<Bundle> {
 
 /// Time the external tool independently. Leave the collector's raw output in the private input tree.
 pub fn record(root: &Path, visit: u16, pid: u32, host: Collector) -> Result<()> {
-    use std::{process::Command, time::Instant};
+    let executable = match host {
+        Collector::Presentmon => "PresentMon.exe",
+        Collector::MetalHud => "/usr/bin/log",
+        Collector::Mangohud => anyhow::bail!(
+            "enable MangoHud at launch with log_interval=0 and import mangohud.csv using run"
+        ),
+    };
+    record_with(
+        root,
+        visit,
+        pid,
+        host,
+        std::process::Command::new(executable),
+    )
+}
+
+fn record_with(
+    root: &Path,
+    visit: u16,
+    pid: u32,
+    host: Collector,
+    mut command: std::process::Command,
+) -> Result<()> {
+    use std::time::Instant;
     let plan: Plan = read_json(&root.join("plan.json"))?;
     ensure!(
         plan.collector == host,
@@ -261,44 +285,42 @@ pub fn record(root: &Path, visit: u16, pid: u32, host: Collector) -> Result<()> 
     let observations = dir.join("observation.json");
     let mut obs: Observation = read_json(&observations)?;
     ensure!(!output.try_exists()?, "visit already has a capture");
+    let temp = tempfile::tempdir_in(&dir)?;
+    let pending = temp.path().join(capture_file(host));
     let pid = pid.to_string();
     let seconds = SUITE.window_seconds.to_string();
-    let mut command = match host {
+    match host {
         Collector::Presentmon => {
-            let mut cmd = Command::new("PresentMon.exe");
-            cmd.args([
-                "--v1_metrics",
-                "--process_id",
-                &pid,
-                "--timed",
-                &seconds,
-                "--terminate_after_timed",
-                "--output_file",
-            ])
-            .arg(&output);
-            cmd
+            command
+                .args([
+                    "--track_frame_type",
+                    "--process_id",
+                    &pid,
+                    "--timed",
+                    &seconds,
+                    "--terminate_after_timed",
+                    "--output_file",
+                ])
+                .arg(&pending);
         }
         Collector::MetalHud => {
-            let mut cmd = Command::new("/usr/bin/log");
-            cmd.args([
-                "stream",
-                "--style",
-                "compact",
-                "--level",
-                "info",
-                "--process",
-                &pid,
-                "--timeout",
-                &seconds,
-                "--predicate",
-                r#"eventMessage CONTAINS "metal-HUD:""#,
-            ])
-            .stdout(File::create_new(&output)?);
-            cmd
+            command
+                .args([
+                    "stream",
+                    "--style",
+                    "compact",
+                    "--level",
+                    "info",
+                    "--process",
+                    &pid,
+                    "--timeout",
+                    &seconds,
+                    "--predicate",
+                    r#"eventMessage CONTAINS "metal-HUD:""#,
+                ])
+                .stdout(File::create_new(&pending)?);
         }
-        Collector::Mangohud => anyhow::bail!(
-            "enable MangoHud at launch with log_interval=0 and import mangohud.csv using run"
-        ),
+        Collector::Mangohud => unreachable!("MangoHud logs at launch"),
     };
     println!("{} · {} s · {}", slot.id(), seconds, host.name());
     let start = Instant::now();
@@ -306,12 +328,97 @@ pub fn record(root: &Path, visit: u16, pid: u32, host: Collector) -> Result<()> 
         .status()
         .context("external collector could not start")?;
     let wall = u32::try_from(start.elapsed().as_millis())?;
-    ensure!(
-        status.success() && output.metadata()?.len() > 0,
-        "collector failed or returned no data"
-    );
+    drop(command);
+    ensure!(status.success(), "collector failed");
+    let captured =
+        capture::parse(host, File::open(&pending)?).context("no usable external capture")?;
+    if let Some(metadata) = captured.presentmon {
+        ensure!(
+            metadata.frame_type_tracked,
+            "PresentMon did not export FrameType"
+        );
+    }
     obs.wall_ms = Some(wall);
     fs::write(observations, serde_json::to_vec_pretty(&obs)?)?;
+    fs::hard_link(&pending, &output).context("could not publish capture")?;
     println!("Recorded {wall} ms. Check the observation and copy any Cinnabar report now.");
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn prepare(host: Collector) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Plan {
+            suite: SUITE.clone(),
+            profile: Profile::Competitive1080,
+            collector: host,
+            clients: vec![Client::Cinnabar, Client::Perlin],
+            scenes: vec![Scene::Vista12],
+        };
+        plan(&p, Some(&dir.path().join("input"))).unwrap();
+        dir
+    }
+    fn fake(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script, "collector"]);
+        cmd
+    }
+    #[test]
+    fn metal_failures_never_block_a_retry() {
+        let tmp = prepare(Collector::MetalHud);
+        let root = tmp.path().join("input");
+        let visit = root.join("01-cinnabar-vista_12");
+        for cmd in [
+            Command::new(tmp.path().join("absent")),
+            fake("echo failed; exit 1"),
+            fake("echo 'metal-HUD: 1,2'"),
+        ] {
+            assert!(record_with(&root, 1, 42, Collector::MetalHud, cmd).is_err());
+            assert!(!visit.join("metal.log").exists());
+            assert_eq!(fs::read_dir(&visit).unwrap().count(), 1);
+        }
+        record_with(
+            &root,
+            1,
+            42,
+            Collector::MetalHud,
+            fake("echo 'metal-HUD: 1,2,3,4,5'"),
+        )
+        .unwrap();
+        assert!(visit.join("metal.log").exists());
+    }
+    #[test]
+    fn a_metal_preamble_alone_cannot_commit_a_recording() {
+        let tmp = prepare(Collector::MetalHud);
+        let root = tmp.path().join("input");
+        let visit = root.join("01-cinnabar-vista_12");
+        let cmd = fake(
+            "echo 'Filtering the log data using \"composedMessage CONTAINS \"metal-HUD:\"\"'; echo 'Timestamp               Ty Process[PID:TID]'",
+        );
+        assert!(record_with(&root, 1, 42, Collector::MetalHud, cmd).is_err());
+        assert!(!visit.join("metal.log").exists());
+        assert!(
+            read_json::<Observation>(&visit.join("observation.json"))
+                .unwrap()
+                .wall_ms
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn presentmon_tracks_frame_types_with_default_metrics() {
+        let tmp = prepare(Collector::Presentmon);
+        let root = tmp.path().join("input");
+        let cmd = fake(
+            r#"case " $* " in *" --v1_metrics "*|*" --v2_metrics "*) exit 2;; *" --track_frame_type "*) ;; *) exit 3;; esac
+while [ "$1" != --output_file ]; do shift || exit 4; done
+printf 'FrameType,MsBetweenPresents\nApplication,12\n' > "$2""#,
+        );
+        record_with(&root, 1, 42, Collector::Presentmon, cmd).unwrap();
+        assert!(root.join("01-cinnabar-vista_12/presentmon.csv").is_file());
+    }
 }

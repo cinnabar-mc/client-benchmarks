@@ -68,3 +68,12 @@ fn invalid_reports_and_open_ended_labels_are_rejected() {
         assert!(DiagnosticStageReport::redact(s).is_err());
     }
 }
+
+#[test]
+fn only_native_gpu_stage_names_are_retained() {
+    let report=DiagnosticStageReport::redact(&format!("{TEXT}\n- opaque 4.00 ms\n- transparent 1.00 ms\n- gpu_opaque 2.12 ms\n- gpu_transparent 0.15 ms")).unwrap();
+    let map = serde_json::to_value(report.frame_map).unwrap();
+    assert!(map.get("opaque").is_none() && map.get("transparent").is_none());
+    assert_eq!(map["gpu_opaque"], 2.12);
+    assert_eq!(map["gpu_transparent"], 0.15);
+}

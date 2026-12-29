@@ -1,4 +1,8 @@
-# Untimed, HUD hidden, static noon, no fog or weather. Coordinates relative to camera.
+# Untimed at static noon, no fog or weather. Coordinates relative to camera.
+calibration_hud_visible = false
+nametag_hud_visible = true
+# Minimum width of each overhang, gap and stair feature, in suite detail_chunks order.
+detail_unit_blocks = [1, 2, 4, 6]
 pose = [0, 80, 0]
 pitch = 0
 yaw = 0
@@ -6,9 +10,9 @@ yaw = 0
 pole_offsets = [[0, -16, 32], [0, 16, 32]]
 checkerboard = "Native pixel alternation at center. Verify fixed internal resolution at both rail ends."
 distance_probes = "At each in-range detail_chunks distance in suite.toml, verify the tower silhouette."
-detail_probes = "At each tower resolve the overhang, one-block gap and stair steps. Record one pass bit per distance."
+detail_probes = "At each tower resolve the overhang, gap and stairs scaled by detail_unit_blocks. Record one pass bit per distance."
 image_diff = "LOD only. Mean absolute RGB channel error against the matched full-detail reference, divided by 255, in basis points."
-counts = "Record the minimum visible actor, nametag, item and particle counts over three fixed census frames."
+counts = "Record the minimum visible actor, item and particle counts over three fixed frames. Repeat with HUD visible to count nametags."
 actor_motion = "Keep all humanoids in armor and continuously swinging. All actors must stay within 48 blocks."
 actor_grid = [20, 10]
 actor_pattern = "Count distinct colored markers on 200 actors. Repeat the count from the opposite end."

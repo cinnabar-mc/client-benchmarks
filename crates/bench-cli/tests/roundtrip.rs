@@ -88,7 +88,7 @@ fn setup(dir: &Path, collector: Collector) {
             Collector::Mangohud => (
                 "mangohud.csv",
                 format!(
-                    "os,cpu\nLinux,PRIVATE\nfps,frametime\n{}",
+                    "os,cpu,gpu,ram,kernel,driver,cpuscheduler\nLinux,PRIVATE,PRIVATE,16,PRIVATE,PRIVATE,PRIVATE\nfps,frametime\n{}",
                     values
                         .iter()
                         .map(|v| format!("9999,{v}\n"))
@@ -149,7 +149,7 @@ fn attachments_are_opt_in_redacted_and_cannot_change_a_score() {
     let html = fs::read_to_string(root.join("result.html")).unwrap();
     for text in [
         "Where each client loses",
-        "<details>",
+        "<details id=diagnostic-1>",
         "actor_preparation",
         "Perlin +",
         "3.55 ms",
@@ -259,4 +259,95 @@ fn planning_pins_local_server_and_capture_refuses_overwrite() {
         .success()
     );
     assert_eq!(fs::read(file).unwrap(), before);
+}
+
+fn report_from_input(root: &Path) -> String {
+    ok(
+        root,
+        &["run", "input", "--diagnostics", "--out", "sample.zip"],
+    );
+    ok(root, &["report", "sample.zip", "--out", "report.html"]);
+    fs::read_to_string(root.join("report.html")).unwrap()
+}
+
+#[test]
+fn custom_runs_disclose_provenance_and_link_the_expandable_visit() {
+    let tmp = tempfile::tempdir().unwrap();
+    setup(tmp.path(), Collector::Presentmon);
+    let html = report_from_input(tmp.path());
+    assert!(html.contains("self-reported, not verified"));
+    assert!(html.contains("<details id=diagnostic-1>"));
+}
+
+#[test]
+fn visit_log_shows_actual_rd_independently_of_census() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    setup(root, Collector::Presentmon);
+    for i in [2, 3] {
+        let path = root.join(format!("input/{i:02}-perlin-armor_200/observation.json"));
+        let mut obs: Observation = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if i == 2 {
+            obs.settings.as_mut().unwrap().granted_chunks = 7;
+            obs.census = None;
+        } else {
+            obs.settings = None;
+        }
+        fs::write(path, serde_json::to_vec(&obs).unwrap()).unwrap();
+    }
+    let html = report_from_input(root);
+    assert!(html.contains("<td>7<td colspan=4>Missing census"));
+    assert!(html.contains("<td>—<td>200<td>200<td>0<td>0"));
+}
+
+#[test]
+fn presentmon_metadata_is_redacted_counted_and_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    setup(root, Collector::Presentmon);
+    let path = root.join("input/01-cinnabar-armor_200/presentmon.csv");
+    let mut csv = String::from(
+        "FrameType,MsBetweenPresents,PresentMode,SyncInterval,MsUntilDisplayed\nNA,0,Other,0,NA\n",
+    );
+    csv.push_str("Application,20.5,Composed: Flip,1,NA\n");
+    csv.push_str(&"Application,20,PRIVATE,0,NA\n".repeat(749));
+    csv.push_str(&"Application,20,Hardware: Independent Flip,0,8.4\n".repeat(2250));
+    fs::write(path, csv).unwrap();
+    let html = report_from_input(root);
+    let result = read_json(root, &["reduce", "sample.zip"]);
+    let first = &result["results"]["visits"][0];
+    assert_eq!(first["dropped_pct"], 25.);
+    assert_eq!(first["gate"]["outcome"], "unmatched");
+    assert_eq!(first["presentmon"]["sync_intervals"], json!([0, 1]));
+    assert!(result["results"]["pairs"].as_array().unwrap().is_empty());
+    for text in [
+        "25.00%",
+        "Composed: Flip",
+        "Hardware: Independent Flip",
+        "SyncInterval",
+        "VSync",
+    ] {
+        assert!(html.contains(text), "{text}");
+    }
+    assert!(!html.contains("PRIVATE") && !result.to_string().contains("PRIVATE"));
+}
+
+#[test]
+fn excess_archive_entries_are_rejected_before_the_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut zip = ZipWriter::new(fs::File::create(tmp.path().join("bad.zip")).unwrap());
+    zip.start_file("manifest.json", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"malformed").unwrap();
+    for i in 0..512 {
+        zip.start_file(format!("{i}.txt"), SimpleFileOptions::default())
+            .unwrap();
+    }
+    zip.finish().unwrap();
+    let result = run(tmp.path(), &["inspect", "bad.zip"]);
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("too many bundle members")
+    );
 }

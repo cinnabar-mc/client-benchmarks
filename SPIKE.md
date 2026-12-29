@@ -6,16 +6,16 @@ Use a trusted release of each client and the same local snapshot for every visit
 
 1. Check `unastar --capabilities` for 1.26.70 and NetherNet. Independently check the Unastar build against the revision printed by `client-benchmarks doctor`. The capability line cannot establish a commit.
 2. Generate the plan below. It creates a loopback server configuration under `input/server`, private recording folders, a settings target and the census specification. Restore the prepared world to `input/server/worlds/default` and provide its required local data. An empty world is useful for testing connection and capture only.
-3. In a second terminal, run `cd input/server` then `unastar`. Leave it running. In the original terminal run `client-benchmarks doctor --probe` and connect to `127.0.0.1:19132`. Confirm each client can join and follow the printed camera command. The probe checks only the TCP listener.
-4. Record Cinnabar, Perlin, Perlin, Cinnabar in that order. Restore the scene and reset caches consistently. Put the player anchor near the subjects, set the printed pose, verify the actual profile and take the untimed census. Keep all 200 armored actors swinging within 48 blocks. The CLI programs no actors and sends no camera packets.
+3. In a second terminal, run `cd input/server` then `unastar`. Leave it running. In the original terminal run `client-benchmarks doctor --probe` and connect to `127.0.0.1:19132`. After joining, run `op <player-name>` in the local Unastar console for the connected test player. Keep `allow_cheats = true`. Operator permission is required for `/camera`. Confirm each client follows the printed pose. The probe checks only the TCP listener.
+4. Record Cinnabar, Perlin, Perlin, Cinnabar in that order. Restore the scene and reset caches consistently. Put the player anchor near the subjects, set the printed pose, verify the actual profile and take the untimed census. Start with the static `vista_12` overlook. Hide the HUD for the calibration image. The CLI programs no actors and sends no camera packets.
 5. Start each capture after the 30 s warmup. Keep the client focused for the entire 60 s capture. Use a second terminal over SSH, a delayed command or a second operator. For a delayed command, refocus before the warmup begins.
 
 ## Windows RX 570
 
-Put the [PresentMon console application](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md) on PATH as `PresentMon.exe`. Use PowerShell with permission to collect ETW events.
+Put the [PresentMon console application](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md) version 2.3 or newer on PATH as `PresentMon.exe`. Use PowerShell with permission to collect ETW events.
 
 ```powershell
-client-benchmarks plan --collector presentmon --clients cinnabar,perlin --scenes armor_200 --out input
+client-benchmarks plan --collector presentmon --clients cinnabar,perlin --scenes vista_12 --out input
 Get-Process | Where-Object MainWindowTitle | Select-Object Id, ProcessName
 $visit = 1
 $clientPid = [int](Read-Host 'Game process ID')
@@ -23,14 +23,14 @@ Start-Sleep -Seconds 35
 client-benchmarks capture input --visit $visit --pid $clientPid
 ```
 
-Repeat the capture block with visit 2, 3 and 4 and the current game PID. The wrapper requests `--v1_metrics --process_id PID --timed 60 --terminate_after_timed`. For an existing capture place the single-swap-chain CSV in that visit's `presentmon.csv` and record the independently measured `wall_ms`.
+Repeat the capture block with visit 2, 3 and 4 and the current game PID. Use the default metrics with `--track_frame_type --process_id PID --timed 60 --terminate_after_timed`, as the wrapper does. Leave both metrics compatibility switches off. Check that the CSV includes `FrameType` and `MsBetweenPresents`. Release builds can label uninstrumented presents `Application`, so verify frame generation separately. For an existing capture place the single-swap-chain CSV in that visit's `presentmon.csv` and record the independently measured `wall_ms`.
 
 ## Mac mini
 
 Use a native Metal build for each measured client. Confirm each build is available first. A single available client can exercise capture and inspection with the other slots missing. It cannot yield a paired result.
 
 ```sh
-client-benchmarks plan --collector metal_hud --clients cinnabar,perlin --scenes armor_200 --out input
+client-benchmarks plan --collector metal_hud --clients cinnabar,perlin --scenes vista_12 --out input
 printf 'Path to game executable inside the app bundle: '
 read -r game
 MTL_HUD_ENABLED=1 MTL_HUD_LOG_ENABLED=1 "$game" &
@@ -45,22 +45,22 @@ sleep 35
 client-benchmarks capture input --visit "$visit" --pid "$game_pid"
 ```
 
-The wrapper uses `/usr/bin/log stream` filtered by PID and [Metal HUD](https://developer.apple.com/documentation/xcode/monitoring-your-metal-apps-graphics-performance) prefix. Confirm `metal.log` has consecutive frame batches. Truncated or missing batches require a new visit. The HUD itself may change performance. Compare within this collector only.
+The wrapper uses `/usr/bin/log stream` filtered by PID and [Metal HUD](https://developer.apple.com/documentation/xcode/monitoring-your-metal-apps-graphics-performance) prefix. Metal reports batches about once per second. Hold the static pose for a full batch before capture and through the last batch. For moving rails, synchronize the start and stop to batch boundaries on every client. The wrapper cannot align animation or trim partial windows. Check consecutive frame indices and elapsed coverage. Retry incomplete or misaligned visits using a fresh plan. An empty stream or preamble alone fails capture and leaves the slot free for retry. The HUD itself may change performance. Compare within this collector only.
 
 ## Linux
 
-Use [MangoHud](https://github.com/flightlessmango/MangoHud) on Wayland with `MANGOHUD_CONFIG=log_interval=0,log_duration=60,output_folder=/path/to/private/logs`. Generate the same plan with `--collector mangohud`. Start logging after warmup. Put the per-frame CSV in each visit's `mangohud.csv` and supply measured `wall_ms`. Aggregate logs are unsuitable.
+Use [MangoHud](https://github.com/flightlessmango/MangoHud) on Wayland with `MANGOHUD_CONFIG=log_interval=0,log_duration=60,output_folder=/path/to/private/logs`. Generate the same plan with `--collector mangohud`. Start logging after warmup. Put the per-frame CSV in each visit's `mangohud.csv` and supply measured `wall_ms`. Preserve the original `os,cpu,gpu,…` header, system information row and frame header. Aggregate logs are unsuitable.
 
 ## Complete the observations
 
 Set real `ram_gib` and `refresh_hz` in `input/hardware.json`. CPU and GPU accept `other`, `apple_m1` through `apple_m4`, or respectively `ryzen5_3600` and `radeon_rx570`. Leave unlisted models as `other`. Keep the planned OS.
 
-For each recorded visit, edit its `observation.json`. Keep the measured wall time written by `capture`, including tool start and stop overhead. Replace `settings` with the actual values using the shape of `target-armor_200.json`. Fill `generated_frames` and `unfocused_frames` with measured counts. Leave unknown observations null. Use this shape for `census` with actual readings. The following numbers are illustrative.
+For each recorded visit, edit its `observation.json`. Keep the measured wall time written by `capture`, including tool start and stop overhead. Replace `settings` with the actual values using the shape of `target-vista_12.json`. Fill `generated_frames` and `unfocused_frames` with measured counts. Leave unknown observations null. Use this shape for `census` with actual readings. The following numbers are illustrative.
 
 ```json
 {
   "vertical_fov": 70, "render_scale_percent": 100, "msaa_samples": 1,
-  "visible_actors": 200, "visible_nametags": 200, "visible_items": 0, "visible_particles": 0,
+  "visible_actors": 0, "visible_nametags": 0, "visible_items": 0, "visible_particles": 0,
   "distance_probes": [true, false, false, false],
   "detail_probes": [true, false, false, false],
   "image_diff_bp": null
@@ -76,4 +76,6 @@ client-benchmarks reduce session.cbench.zip > session.json
 client-benchmarks report session.cbench.zip --out session.html
 ```
 
-Repeat with a fresh plan and `--clients cinnabar,perlin,retail` for the Windows three-client check. Validate that deliberately changing FOV, render scale or actor counts on a copy withholds that scene. Keep the original recordings intact.
+After the static spike, use a fresh `armor_200` plan to exercise the tag limit. Calibrate with HUD hidden, then enable it for the separate nametag census. Keep all 200 armored actors swinging within 48 blocks. Record actual visible counts. A client showing 128 of 200 tags is `Unmatched`.
+
+Repeat with a fresh plan and `--clients cinnabar,perlin,retail` for the Windows three-client check. Validate that deliberately changing FOV, render scale or required actor counts on a copy withholds that scene. Keep the original recordings intact.

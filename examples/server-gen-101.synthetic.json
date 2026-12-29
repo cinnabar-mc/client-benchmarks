@@ -1,4 +1,7 @@
 {
+  "implementation": "unastar",
+  "revision": "5713269f69409b988ee4284addf908ae8dc11448",
+  "hardware": {"os": "linux", "cpu": "other", "logical_cpus": 8, "ram_gib": 32},
   "case": "gen_101",
   "seed": 8500081009970950196,
   "chunks": 10201,

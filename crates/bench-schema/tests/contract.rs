@@ -125,6 +125,7 @@ fn session() -> Manifest {
             ms[0] += f64::from(slot.number);
             Visit {
                 slot,
+                presentmon: None,
                 frames: Some(FrameIntervals::try_from(ms).unwrap()),
                 observation: observation(),
             }
@@ -370,6 +371,7 @@ fn workload(scene: Scene) -> Manifest {
             ms[0] += f64::from(slot.number);
             Visit {
                 slot,
+                presentmon: None,
                 observation: obs,
                 frames: Some(FrameIntervals::try_from(ms).unwrap()),
             }
@@ -501,11 +503,11 @@ fn flight_ladder_requires_optical_evidence_and_twice_the_demand() {
         .flight
         .as_mut()
         .unwrap()
-        .visible_columns = 101;
+        .visible_columns = 23_000;
     let r = m.reduce().unwrap();
     assert!(r.flights.iter().all(|l| l.steps[3].server_limited));
     assert_eq!(r.flights[0].max_sustainable_bps, Some(32));
-    close(r.flights[0].visible_columns_per_sec.unwrap(), 101. / 60.);
+    close(r.flights[0].visible_columns_per_sec.unwrap(), 23_000. / 60.);
     assert_eq!(r.flights[1].max_sustainable_bps, Some(128));
     assert!(r.flights[0].steps[0].frames.unwrap().p99_ms > 0.);
     m.visits[0].observation.flight = None;
@@ -537,15 +539,128 @@ fn cold_and_warm_joins_require_latency_and_never_decide_fps_wins() {
 }
 
 #[test]
-fn flight_cannot_count_more_new_columns_than_were_demanded() {
+fn flight_cannot_exceed_demand_by_more_than_one_strip() {
     let mut m = workload(Scene::Fly32);
     m.visits[0]
         .observation
         .flight
         .as_mut()
         .unwrap()
-        .visible_columns += 1;
+        .visible_columns += 66;
     let r = m.reduce().unwrap();
     assert!(r.visits[0].gate.issues.contains(&Issue::FlightEvidence));
     assert!(r.flights.iter().all(|l| !l.steps[0].sustainable));
+}
+
+#[test]
+fn exact_three_percent_is_a_win_in_both_directions() {
+    let a = [61.8; 2];
+    let b = [60.; 2];
+    assert_eq!(compare(&a, &b).unwrap().verdict, Verdict::Win);
+    assert_eq!(compare(&b, &a).unwrap().verdict, Verdict::Loss);
+    assert_eq!(compare(&[61.799999; 2], &b).unwrap().verdict, Verdict::Tie);
+}
+
+#[test]
+fn near_full_disc_cannot_hide_most_of_the_demand() {
+    let mut m = workload(Scene::Fly96);
+    m.visits[0]
+        .observation
+        .flight
+        .as_mut()
+        .unwrap()
+        .visible_columns = 101;
+    let r = m.reduce().unwrap();
+    assert!(r.visits[0].gate.issues.contains(&Issue::FlightEvidence));
+    assert!(!r.flights[0].steps[0].sustainable);
+}
+#[test]
+fn crossing_a_chunk_edge_allows_one_strip_of_rounding() {
+    let mut m = workload(Scene::Fly96);
+    m.visits[0].observation.wall_ms = Some(59_999);
+    let f = m.visits[0].observation.flight.as_mut().unwrap();
+    f.visible_columns += 192;
+    f.min_complete_bp = 10000;
+    assert_eq!(
+        m.reduce().unwrap().visits[0].gate.outcome,
+        RunOutcome::Valid
+    );
+    m.visits[0]
+        .observation
+        .flight
+        .as_mut()
+        .unwrap()
+        .visible_columns += 2;
+    assert_eq!(
+        m.reduce().unwrap().visits[0].gate.outcome,
+        RunOutcome::Invalid
+    );
+}
+#[test]
+fn a_failed_step_breaks_the_ladder_for_that_client() {
+    let mut m = workload(Scene::Fly32);
+    m.visits[0]
+        .observation
+        .flight
+        .as_mut()
+        .unwrap()
+        .p99_visible_ms = 1001;
+    let r = m.reduce().unwrap();
+    assert_eq!(r.flights[0].max_sustainable_bps, None);
+    assert!(r.flights[0].steps.iter().all(|s| !s.sustainable));
+    assert_eq!(r.flights[1].max_sustainable_bps, Some(256));
+}
+#[test]
+fn missing_flight_observations_cannot_prove_a_server_limit() {
+    let mut m = workload(Scene::Fly64);
+    m.visits[0].observation.flight = None;
+    let r = m.reduce().unwrap();
+    assert!(
+        r.flights
+            .iter()
+            .all(|l| !l.steps[0].server_limited && l.steps[0].frames.is_none())
+    );
+}
+#[test]
+fn calibration_and_tag_census_use_distinct_hud_states() {
+    let spec: toml::Value =
+        toml::from_str(include_str!("../../../suites/v1/optical-census.toml")).unwrap();
+    assert_eq!(
+        spec.get("calibration_hud_visible")
+            .and_then(toml::Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        spec.get("nametag_hud_visible")
+            .and_then(toml::Value::as_bool),
+        Some(true)
+    );
+    let mut m = workload(Scene::Armor200);
+    m.visits[0]
+        .observation
+        .census
+        .as_mut()
+        .unwrap()
+        .visible_nametags = 128;
+    assert_eq!(
+        m.reduce().unwrap().visits[0].gate.outcome,
+        RunOutcome::Unmatched
+    );
+    assert_eq!(workload(Scene::Vista12).reduce().unwrap().pairs.len(), 1);
+}
+#[test]
+fn every_optical_feature_resolves_at_least_two_pixels_at_1080p() {
+    let spec: toml::Value =
+        toml::from_str(include_str!("../../../suites/v1/optical-census.toml")).unwrap();
+    let widths = spec
+        .get("detail_unit_blocks")
+        .and_then(toml::Value::as_array)
+        .unwrap();
+    assert_eq!(widths.len(), SUITE.detail_chunks.len());
+    let target = Profile::Competitive1080.settings(Scene::Vista96Full);
+    let focal =
+        f64::from(target.height) / 2. / (f64::from(target.vertical_fov).to_radians() / 2.).tan();
+    for (distance, width) in SUITE.detail_chunks.into_iter().zip(widths) {
+        assert!(focal * width.as_integer().unwrap() as f64 / (16. * f64::from(distance)) >= 2.);
+    }
 }

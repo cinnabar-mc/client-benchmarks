@@ -11,6 +11,19 @@ pub struct FlightObservation {
     pub p99_visible_ms: u32,
 }
 
+impl FlightObservation {
+    /// The initial and final positions can straddle one extra or one fewer column strip.
+    pub(crate) fn plausible(self, rd: u16, speed: u16, wall_ms: u32) -> bool {
+        let strip = 2 * u64::from(rd) + 1;
+        let demand = strip * u64::from(speed) * u64::from(wall_ms);
+        let visible = u64::from(self.visible_columns);
+        let upper = demand.div_ceil(16_000) + strip;
+        let lower =
+            (demand / 16_000 * u64::from(self.min_complete_bp) / 10_000).saturating_sub(strip);
+        self.min_complete_bp <= 10_000 && visible > 0 && (lower..=upper).contains(&visible)
+    }
+}
+
 pub fn demanded_columns_per_sec(rd: u16, speed_bps: u16) -> f64 {
     (2. * f64::from(rd) + 1.) * f64::from(speed_bps) / 16.
 }
@@ -45,6 +58,7 @@ impl FlightLadder {
         client: Client,
     ) -> Validation<Self> {
         let mut steps = vec![];
+        let mut sustained = true;
         for speed in SUITE.flight_speeds {
             let demand = demanded_columns_per_sec(scene.rail().render_distance, speed);
             let group = m
@@ -55,7 +69,7 @@ impl FlightLadder {
             let server_limited = group.clone().any(|(v, _)| {
                 v.observation
                     .flight
-                    .is_none_or(|f| f64::from(f.server_columns_per_s) < 2. * demand)
+                    .is_some_and(|f| f64::from(f.server_columns_per_s) < 2. * demand)
             });
             let eligible = group
                 .clone()
@@ -73,7 +87,7 @@ impl FlightLadder {
                     Some(f64::from(v.observation.flight?.visible_columns) * 1000. / f64::from(t))
                 })
                 .reduce(f64::min);
-            let sustainable = eligible
+            sustained &= eligible
                 && !server_limited
                 && complete.is_some_and(|v| v >= 9900)
                 && latency.is_some_and(|v| v <= 1000);
@@ -90,7 +104,7 @@ impl FlightLadder {
                 p99_visible_ms: latency,
                 visible_columns_per_sec: visible,
                 frames,
-                sustainable,
+                sustainable: sustained,
             });
         }
         let best = steps.iter().rev().find(|s| s.sustainable);

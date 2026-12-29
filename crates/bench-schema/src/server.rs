@@ -1,4 +1,4 @@
-use crate::{LazyLock, Validation};
+use crate::{Cpu, LazyLock, Platform, SUITE, Validation};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +60,26 @@ pub struct TntResult {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ServerHardware {
+    pub os: Platform,
+    pub cpu: Cpu,
+    pub logical_cpus: u16,
+    pub ram_gib: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerImplementation {
+    Unastar,
+    Bds,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerBenchmarkResult {
+    pub implementation: ServerImplementation,
+    pub revision: String,
+    pub hardware: ServerHardware,
     pub case: ServerCase,
     pub seed: u64,
     pub wall_ms: u64,
@@ -77,6 +96,7 @@ pub struct ServerBenchmarkResult {
 
 #[derive(Debug, Serialize)]
 pub struct ServerMetrics {
+    pub worst_tick_ms: Option<u64>,
     pub chunks_per_s: Option<f64>,
     pub chunks_per_cpu_s: Option<f64>,
     pub exact_match_pct: Option<f64>,
@@ -87,6 +107,30 @@ impl ServerBenchmarkResult {
     pub fn reduce(&self) -> Validation<ServerMetrics> {
         use ServerCase::*;
         let spec = &*SERVER_SUITE;
+        let revision_ok = match self.implementation {
+            ServerImplementation::Unastar => {
+                self.revision.len() == 40 && self.revision.bytes().all(|c| c.is_ascii_hexdigit())
+            }
+            ServerImplementation::Bds => {
+                self.revision == SUITE.bedrock_version
+                    || self
+                        .revision
+                        .strip_prefix(&SUITE.bedrock_version)
+                        .and_then(|s| s.strip_prefix('.'))
+                        .is_some_and(|build| {
+                            !build.is_empty()
+                                && build.len() <= 6
+                                && build.bytes().all(|c| c.is_ascii_digit())
+                        })
+            }
+        };
+        if !revision_ok
+            || (self.case == GenBds && self.implementation != ServerImplementation::Bds)
+            || self.hardware.logical_cpus == 0
+            || !(1..=4096).contains(&self.hardware.ram_gib)
+        {
+            return Err("invalid server implementation, revision or hardware");
+        }
         if self.seed != spec.seed
             || !spec.cases.contains(&self.case)
             || self.wall_ms == 0
@@ -133,10 +177,15 @@ impl ServerBenchmarkResult {
         {
             return Err("invalid TNT workload or timings");
         }
-        if self.worst_tick_ms.is_some_and(|n| n > self.wall_ms) {
-            return Err("tick exceeds measurement window");
+        if (matches!(self.case, Mobs | Spread100) && self.worst_tick_ms.is_none())
+            || self
+                .worst_tick_ms
+                .is_some_and(|n| n == 0 || n > self.wall_ms)
+        {
+            return Err("missing or invalid tick time");
         }
         Ok(ServerMetrics {
+            worst_tick_ms: self.worst_tick_ms,
             chunks_per_s: self
                 .chunks
                 .map(|n| f64::from(n) * 1000. / self.wall_ms as f64),

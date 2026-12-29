@@ -2,6 +2,8 @@
 
 Founded by Cinnabar developers; open MIT/Apache-2.0 methodology & adapters — Perlin and community contributors invited to own their adapters.
 
+The Cinnabar team also maintains [Unastar](https://github.com/cinnabar-mc/axolotl-stack). V1 pins [commit `5713269f69`](https://github.com/cinnabar-mc/axolotl-stack/commit/5713269f69409b988ee4284addf908ae8dc11448) from `feat/v70-protocol`. The full revision is in [suite.toml](suites/v1/suite.toml).
+
 Compare shipping Cinnabar, Perlin and Retail Bedrock clients on one machine against local Unastar 1.26.70 over NetherNet. External frame intervals decide the result. A Cinnabar performance report can explain a slow visit without contributing a single frame to its score.
 
 **Local scaffold.** The CLI plans visits, records a selected Windows or macOS process, imports external traces on three operating systems, checks evidence and writes offline reports. Operators supply clients, a pinned server, world snapshots and optical observations. Automatic world construction, rail execution, screenshot analysis, server load generation and public verification are pending. No live result is claimed.

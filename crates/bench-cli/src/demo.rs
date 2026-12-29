@@ -57,7 +57,7 @@ pub fn build() -> Result<Bundle> {
                         128
                     };
                 let demand = demanded_columns_per_sec(rail.render_distance, speed);
-                let visible_fraction = if sustainable { 0.997 } else { 0.92 };
+                let visible_fraction = if sustainable { 0.997 } else { 0.925 };
                 FlightObservation {
                     server_columns_per_s: 5000,
                     visible_columns: (demand * f64::from(SUITE.window_seconds) * visible_fraction)
@@ -101,6 +101,12 @@ pub fn build() -> Result<Bundle> {
             slot,
             observation,
             frames: Some(frames),
+            presentmon: Some(PresentMonMetadata {
+                modes: [FlipMode::IndependentFlip].into(),
+                sync_intervals: [0].into(),
+                frame_type_tracked: true,
+                dropped: Some(u32::from(slot.number) % 5),
+            }),
         });
         if slot.client == Client::Cinnabar && matches!(slot.scene, Armor200 | DenseBase) {
             let crowd = slot.scene == Armor200;

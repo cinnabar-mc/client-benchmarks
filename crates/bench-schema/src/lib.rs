@@ -12,7 +12,7 @@ pub use stats::*;
 pub use verify::*;
 
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 pub type Validation<T> = Result<T, &'static str>;
 
@@ -380,12 +380,43 @@ pub struct Observation {
     pub unfocused_frames: Option<u32>,
 }
 
+/// Only these external PresentMon labels may enter a public bundle.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+pub enum FlipMode {
+    #[serde(rename = "Hardware: Legacy Flip")]
+    LegacyFlip,
+    #[serde(rename = "Hardware: Legacy Copy to front buffer")]
+    LegacyCopy,
+    #[serde(rename = "Hardware: Independent Flip")]
+    IndependentFlip,
+    #[serde(rename = "Composed: Flip")]
+    ComposedFlip,
+    #[serde(rename = "Composed: Copy with GPU GDI")]
+    GpuCopy,
+    #[serde(rename = "Composed: Copy with CPU GDI")]
+    CpuCopy,
+    #[serde(rename = "Hardware Composed: Independent Flip")]
+    HardwareComposed,
+    Other,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresentMonMetadata {
+    pub dropped: Option<u32>,
+    pub modes: BTreeSet<FlipMode>,
+    pub sync_intervals: BTreeSet<i8>,
+    pub frame_type_tracked: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Visit {
     pub slot: Slot,
     pub observation: Observation,
     pub frames: Option<FrameIntervals>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presentmon: Option<PresentMonMetadata>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

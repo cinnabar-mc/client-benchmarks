@@ -196,6 +196,7 @@ fn main() -> Result<()> {
                 visit["frames"] =
                     serde_json::json!({"count":result.metrics.map(|m|m.frames),"units":"ms"});
                 visit["gate"] = serde_json::to_value(result.gate)?;
+                visit["dropped_pct"] = serde_json::to_value(result.dropped_pct)?;
             }
             view["diagnostics"] = serde_json::to_value(&b.diagnostics)?;
             println!("{}", serde_json::to_string_pretty(&view)?);
