@@ -162,25 +162,80 @@ fn csv_intervals(
 
 const METAL_MARKER: &str = "metal-HUD:";
 
-/// Read the owner of a HUD line from the `process[pid:thread]` prefix that NSLog and `log stream`
-/// write. The outer `None` means the line has no HUD data.
+/// `log stream` adds one of these after the process on macOS 27, or both in this order.
+const METAL_LIBRARY: &str = "(libMTLHud.dylib)";
+const METAL_SUBSYSTEM: &str = "[com.apple.metal.hud:Logging]";
+
+/// Split the text before the marker into the part ending in `process[pid:thread]` and its labels.
+fn metal_origin(prefix: &str) -> (&str, &str) {
+    let prefix = prefix.trim_end();
+    let mut origin = prefix;
+    for label in [METAL_SUBSYSTEM, METAL_LIBRARY] {
+        origin = origin.strip_suffix(label).unwrap_or(origin).trim_end();
+    }
+    (origin, prefix[origin.len()..].trim_start())
+}
+
+/// Read the owner of a HUD line from the `process[pid:thread]` right before the marker, as NSLog and
+/// `log stream` write it. The outer `None` means the line has no HUD data.
 pub fn metal_line_pid(line: &str) -> Option<Option<u32>> {
     let (prefix, _) = line.split_once(METAL_MARKER)?;
-    let owner = prefix
-        .split('[')
-        .skip(1)
-        .find_map(|s| s.split_once(':')?.0.parse().ok());
-    Some(owner)
+    let owner = || {
+        let (process, ids) = metal_origin(prefix).0.strip_suffix(']')?.rsplit_once('[')?;
+        let (pid, thread) = ids.split_once(':')?;
+        let named = process.ends_with(|c: char| !c.is_whitespace());
+        let decimal = pid.bytes().all(|b| b.is_ascii_digit());
+        let hex = !thread.is_empty() && thread.bytes().all(|b| b.is_ascii_hexdigit());
+        (named && decimal && hex).then(|| pid.parse().ok())?
+    };
+    Some(owner())
+}
+
+/// Read a `date hh:mm:ss.mmm rest` prefix as the date, milliseconds into the day and the rest.
+fn metal_timestamp(origin: &str) -> Option<(&str, u32, &str)> {
+    let (date, rest) = origin.split_once(' ')?;
+    let (time, rest) = rest.split_once(' ')?;
+    let (clock, millis) = time.split_once('.')?;
+    let seconds = clock.split(':').try_fold(0u32, |total, part| {
+        total.checked_mul(60)?.checked_add(part.parse().ok()?)
+    })?;
+    let time = seconds
+        .checked_mul(1000)?
+        .checked_add(millis.parse().ok()?)?;
+    Some((date, time, rest))
+}
+
+/// macOS 27 `log stream` writes each batch twice in a row, once per label. Match only that pair.
+fn is_metal_pair(first: &str, second: &str) -> bool {
+    let split = |line| {
+        let (prefix, values) = str::split_once(line, METAL_MARKER)?;
+        let (origin, label) = metal_origin(prefix);
+        Some((metal_timestamp(origin)?, label, values.trim()))
+    };
+    let (Some((a, a_label, a_values)), Some((b, b_label, b_values))) =
+        (split(first), split(second))
+    else {
+        return false;
+    };
+    let labels = [a_label, b_label];
+    labels.contains(&METAL_LIBRARY)
+        && labels.contains(&METAL_SUBSYSTEM)
+        && a_values == b_values
+        && (a.0, a.2) == (b.0, b.2)
+        // The two entries can fall on either side of a millisecond.
+        && a.1.abs_diff(b.1) <= 1
 }
 
 /// Apple emits one line per batch with a frame index, two memory values, then interval/GPU pairs.
 fn metal_intervals(source: impl BufRead) -> Result<Vec<f64>> {
     let mut ms = vec![];
     let mut batches = vec![];
-    let mut last = String::new();
+    // The line right before this one, if it was a batch that still lacks its duplicate.
+    let mut unpaired: Option<String> = None;
     let mut zeros = 0;
     for line in source.lines() {
         let line = line?;
+        let previous = unpaired.take();
         if line
             .trim_start()
             .starts_with("Filtering the log data using ")
@@ -194,12 +249,9 @@ fn metal_intervals(source: impl BufRead) -> Result<Vec<f64>> {
             !values.contains("<private>"),
             "macOS redacted the Metal HUD intervals as <private> in /usr/bin/log stream. Redirect the game's stdout and stderr to a file and capture with --metal-log <path>"
         );
-        // macOS 27 logs each batch under both the library and the com.apple.metal.hud subsystem.
-        let values = values.trim();
-        if values == last {
+        if previous.is_some_and(|previous| is_metal_pair(&previous, &line)) {
             continue;
         }
-        values.clone_into(&mut last);
         let fields: Vec<_> = values.split(',').map(str::trim).collect();
         ensure!(
             fields.len() >= 5 && fields.len() % 2 == 1,
@@ -218,6 +270,7 @@ fn metal_intervals(source: impl BufRead) -> Result<Vec<f64>> {
                 interval
             });
         }
+        unpaired = Some(line);
     }
     check_metal_batches(&batches)?;
     ensure!(
@@ -412,6 +465,97 @@ Timestamp               Ty Process[PID:TID]
         let once: String = CINNABAR.iter().map(|&(i, n, p)| hud(i, n, p)).collect();
         assert_eq!(metal(&twice).unwrap(), metal(&once).unwrap());
         assert!(metal(&once.repeat(2)).is_err());
+    }
+    #[test]
+    fn metal_collapses_only_the_known_log_stream_pair() {
+        let line = |time: &str, label: &str, index: u64| {
+            hud(index, 60, "16.53,16.60")
+                .replace("10:12:06.188", time)
+                .replace("] metal", &format!("] {label}metal"))
+        };
+        let (library, subsystem) = ("(libMTLHud.dylib) ", "[com.apple.metal.hud:Logging] ");
+        let a = line("10:12:07.188", library, 483);
+        let b = line("10:12:07.188", subsystem, 483);
+        for pair in [
+            a.clone() + &b,
+            b.clone() + &a,
+            // The two entries can fall on either side of a millisecond.
+            a.clone() + &line("10:12:07.189", subsystem, 483),
+            line("10:12:07.999", library, 483) + &line("10:12:08.000", subsystem, 483),
+        ] {
+            assert_eq!(metal(&pair).unwrap().len(), 60, "{pair}");
+        }
+        let plain = line("10:12:07.188", "", 483);
+        for repeated in [
+            a.clone() + &b + &a,
+            a.clone() + &b + &b,
+            a.clone() + &b + &a + &b,
+            a.repeat(2),
+            b.repeat(2),
+            b.clone() + &plain,
+            a.clone() + &b.replace("16.53", "16.54"),
+            plain.repeat(2),
+            plain.repeat(3),
+            a.clone() + &plain,
+            a.clone() + "unrelated\n" + &b,
+            a.clone() + &line("10:12:08.188", subsystem, 483),
+            a.clone() + &b.replace("2026-12-29", "2026-12-30"),
+            a.clone() + &b.replace("48887", "48888"),
+            a.clone() + &b.replace("44498973", "44498974"),
+            plain.clone() + &line("10:12:08.188", "", 483),
+        ] {
+            assert!(metal(&repeated).is_err(), "{repeated}");
+        }
+        // Different batches are never a pair, whatever their labels.
+        let next = line("10:12:07.188", subsystem, 543);
+        assert_eq!(metal(&(a + &next)).unwrap().len(), 120);
+    }
+    #[test]
+    fn metal_rejects_empty_payloads_anywhere() {
+        let good = hud(483, 60, "16.53,16.60");
+        for empty in ["metal-HUD:\n", "cinnabar[48887:1] metal-HUD:   \n"] {
+            for data in [
+                empty.to_owned() + &good,
+                good.clone() + empty,
+                empty.repeat(2) + &good,
+            ] {
+                assert!(metal(&data).is_err(), "{data}");
+            }
+        }
+    }
+    #[test]
+    fn metal_line_owner_is_the_process_right_before_the_marker() {
+        let nslog = "2026-12-29 10:12:06.188 cinnabar[48887:44498973] metal-HUD: 423,461.62";
+        let library = "2026-12-29 10:12:07.188 Df cinnabar[48887:2a6fe20] (libMTLHud.dylib) metal-HUD: 483,461.62";
+        let subsystem = "2026-12-29 10:12:07.188 Df cinnabar[48887:2a6fe20] [com.apple.metal.hud:Logging] metal-HUD: 483,461.62";
+        let both = "2026-12-29 10:12:07.188 Df My Game[48887:2a6fe20] (libMTLHud.dylib) [com.apple.metal.hud:Logging] metal-HUD: 483";
+        for line in [nslog, library, subsystem, both] {
+            assert_eq!(metal_line_pid(line), Some(Some(48887)), "{line}");
+            let prefixed = format!("[123:45] other[124:46] {line}");
+            assert_eq!(metal_line_pid(&prefixed), Some(Some(48887)), "{prefixed}");
+        }
+        assert_eq!(
+            metal_line_pid("[123:45] x cinnabar[1234:42] metal-HUD: 1"),
+            Some(Some(1234))
+        );
+        assert_eq!(
+            metal_line_pid("cinnabar[1234:42] x other[123:45] metal-HUD: 1"),
+            Some(Some(123))
+        );
+        for unowned in [
+            "metal-HUD: 1,2,3,4,5 cinnabar[1234:42]",
+            "[1234:42] metal-HUD: 1",
+            "cinnabar[1234:42] [123:45] metal-HUD: 1",
+            "cinnabar[1234:42] said metal-HUD: 1",
+            "cinnabar[1234:] metal-HUD: 1",
+            "cinnabar[1234] metal-HUD: 1",
+            "cinnabar[+1234:42] metal-HUD: 1",
+            "cinnabar[1234:thread] metal-HUD: 1",
+            "cinnabar[1234:42 metal-HUD: 1",
+        ] {
+            assert_eq!(metal_line_pid(unowned), Some(None), "{unowned}");
+        }
+        assert_eq!(metal_line_pid("cinnabar[1234:42] hello"), None);
     }
     #[test]
     fn metal_explains_redacted_log_stream_payloads() {

@@ -3,8 +3,8 @@ use anyhow::{Context, Result, ensure};
 use bench_schema::*;
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    fs::{self, File, Metadata},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     process::Command,
     time::{Duration, Instant},
@@ -251,10 +251,10 @@ pub fn import(root: &Path, attach: bool) -> Result<Bundle> {
 /// Where a timed recording comes from.
 enum Source<'a> {
     Tool(Command),
-    /// A file that already receives the client's stdout and stderr. `wait` lasts one window.
+    /// A file that already receives the client's stdout and stderr. See `tail_metal_log`.
     Log {
         path: &'a Path,
-        wait: &'a dyn Fn(),
+        tick: &'a mut dyn FnMut(Duration) -> bool,
     },
 }
 
@@ -271,8 +271,18 @@ pub fn record(
             host == Collector::MetalHud,
             "--metal-log needs the metal_hud collector"
         );
-        let wait = || std::thread::sleep(Duration::from_secs(SUITE.window_seconds.into()));
-        return record_with(root, visit, pid, host, Source::Log { path, wait: &wait });
+        const POLL: Duration = Duration::from_millis(100);
+        let window = Duration::from_secs(SUITE.window_seconds.into());
+        let mut tick = |elapsed| {
+            let left = window.saturating_sub(elapsed);
+            std::thread::sleep(left.min(POLL));
+            left > POLL
+        };
+        let source = Source::Log {
+            path,
+            tick: &mut tick,
+        };
+        return record_with(root, visit, pid, host, source);
     }
     let executable = match host {
         Collector::Presentmon => "PresentMon.exe",
@@ -290,46 +300,89 @@ pub fn record(
     )
 }
 
-/// Copy the client's HUD lines that were appended while `wait` ran. Return how long it ran.
+#[cfg(unix)]
+fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// Metal HUD captures only run on macOS.
+#[cfg(not(unix))]
+fn same_file(_: &Metadata, _: &Metadata) -> bool {
+    true
+}
+
+/// Follow the client's redirected output for one window and copy its complete HUD lines.
+/// `tick` gets the elapsed time, waits until the next read and returns false once the window ends.
+/// Return the length of the window.
 fn tail_metal_log(
     path: &Path,
     pid: u32,
-    wait: &dyn Fn(),
+    tick: &mut dyn FnMut(Duration) -> bool,
     out: &mut impl Write,
 ) -> Result<Duration> {
+    const ANCHOR: usize = 64;
     let mut log = File::open(path).context("could not open --metal-log")?;
-    let start = log.metadata()?.len();
-    log.seek(SeekFrom::Start(start))?;
-    let opened = Instant::now();
-    wait();
-    let window = opened.elapsed();
-    let appended = log
-        .metadata()?
-        .len()
-        .checked_sub(start)
-        .context("--metal-log was truncated during capture")?;
-    let mut lines = BufReader::new(log.take(appended));
-    let mut line = vec![];
+    let opened_file = log.metadata()?;
+    let mut offset = opened_file.len();
+    // Remember the bytes right before the read position. A shorter file cannot return them, and a
+    // file that was truncated and grew back between two reads returns different ones.
+    let mut anchor = vec![0; ANCHOR.min(usize::try_from(offset)?)];
+    log.seek(SeekFrom::Start(offset - anchor.len() as u64))?;
+    log.read_exact(&mut anchor)?;
+    // A line already in progress belongs to the time before the window.
+    let mut skip_line = anchor.last().is_some_and(|&byte| byte != b'\n');
+    let mut unread = vec![];
     let (mut kept, mut others) = (0, 0);
-    // A first line cut after its process ID has no owner and is skipped. An unterminated last line
-    // is still being written, so leave it out.
-    while lines.read_until(b'\n', &mut line)? > 0 && line.ends_with(b"\n") {
-        let text = String::from_utf8_lossy(&line);
-        if let Some(owner) = capture::metal_line_pid(&text) {
-            if owner == Some(pid) {
-                out.write_all(text.as_bytes())?;
-                kept += 1;
-            } else {
-                others += 1;
+    let opened = Instant::now();
+    loop {
+        let more = tick(opened.elapsed());
+        let window = opened.elapsed();
+        log.seek(SeekFrom::Start(offset))?;
+        let added = log.read_to_end(&mut unread)?;
+        // Check after reading, so that a change during the read cannot go unnoticed.
+        let mut before = vec![0; anchor.len()];
+        log.seek(SeekFrom::Start(offset - anchor.len() as u64))?;
+        ensure!(
+            log.read_exact(&mut before).is_ok() && before == anchor,
+            "--metal-log was truncated during capture"
+        );
+        ensure!(
+            fs::metadata(path).is_ok_and(|now| same_file(&now, &opened_file)),
+            "--metal-log was replaced during capture"
+        );
+        offset += added as u64;
+        anchor.extend_from_slice(&unread[unread.len() - added..]);
+        anchor.drain(..anchor.len().saturating_sub(ANCHOR));
+
+        // Leave out an unterminated last line, which is still being written.
+        let complete = unread
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        for line in unread[..complete].split_inclusive(|&b| b == b'\n') {
+            if std::mem::take(&mut skip_line) {
+                continue;
+            }
+            let line = String::from_utf8_lossy(line);
+            if let Some(owner) = capture::metal_line_pid(&line) {
+                if owner == Some(pid) {
+                    out.write_all(line.as_bytes())?;
+                    kept += 1;
+                } else {
+                    others += 1;
+                }
             }
         }
-        line.clear();
+        unread.drain(..complete);
+        if !more {
+            ensure!(
+                kept > 0,
+                "--metal-log gained no Metal HUD lines from process {pid} during capture ({others} from other processes)"
+            );
+            return Ok(window);
+        }
     }
-    ensure!(
-        kept > 0,
-        "--metal-log gained no Metal HUD lines from process {pid} during capture ({others} from other processes)"
-    );
-    Ok(window)
 }
 
 fn run_tool(mut command: Command, host: Collector, pid: u32, pending: &Path) -> Result<Duration> {
@@ -400,6 +453,11 @@ fn record_with(
     let output = dir.join(capture_file(host));
     let observations = dir.join("observation.json");
     let mut obs: Observation = read_json(&observations)?;
+    // Find a read-only observation before spending a window on it.
+    File::options()
+        .write(true)
+        .open(&observations)
+        .context("observation.json is not writable")?;
     ensure!(!output.try_exists()?, "visit already has a capture");
     let temp = tempfile::tempdir_in(&dir)?;
     let pending = temp.path().join(capture_file(host));
@@ -411,8 +469,8 @@ fn record_with(
     );
     let wall = match source {
         Source::Tool(command) => run_tool(command, host, pid, &pending)?,
-        Source::Log { path, wait } => {
-            tail_metal_log(path, pid, wait, &mut File::create_new(&pending)?)?
+        Source::Log { path, tick } => {
+            tail_metal_log(path, pid, tick, &mut File::create_new(&pending)?)?
         }
     };
     let wall = u32::try_from(wall.as_millis())?;
@@ -425,8 +483,15 @@ fn record_with(
         );
     }
     obs.wall_ms = Some(wall);
+    let staged = temp.path().join("observation.json");
+    write_json(&staged, &obs)?;
     fs::hard_link(&pending, &output).context("could not publish capture")?;
-    fs::write(observations, serde_json::to_vec_pretty(&obs)?)?;
+    // A capture without its duration would block a retry, so withdraw it if the save fails.
+    if let Err(error) = fs::rename(&staged, &observations) {
+        fs::remove_file(&output)
+            .context("could not save observation.json or withdraw the capture")?;
+        return Err(error).context("could not save observation.json");
+    }
     println!("Recorded {wall} ms. Check the observation and copy any Cinnabar report now.");
     Ok(())
 }
@@ -521,24 +586,39 @@ mod tests {
             "2026-12-29 10:12:07.188 cinnabar[{pid}:44498464] metal-HUD: {index},461.62,1425.11{pairs}\n"
         )
     }
-    /// Append `lines` inside the window of a recording of process 48887.
-    fn tail(root: &Path, log: &Path, lines: &[u8]) -> Result<()> {
-        let wait = || {
-            let mut file = File::options().append(true).open(log).unwrap();
-            file.write_all(lines).unwrap();
-            std::thread::sleep(Duration::from_millis(20));
+    fn append(log: &Path, data: impl AsRef<[u8]>) {
+        let mut file = File::options().append(true).open(log).unwrap();
+        file.write_all(data.as_ref()).unwrap();
+    }
+    /// Record process 48887 while each step changes the log between two reads.
+    fn record_steps(root: &Path, log: &Path, steps: &[&dyn Fn()]) -> Result<()> {
+        let mut steps = steps.iter();
+        let mut tick = |_| match steps.next() {
+            Some(step) => {
+                step();
+                true
+            }
+            None => {
+                std::thread::sleep(Duration::from_millis(20));
+                false
+            }
         };
         let source = Source::Log {
             path: log,
-            wait: &wait,
+            tick: &mut tick,
         };
         record_with(root, 1, 48887, Collector::MetalHud, source)
+    }
+    fn tail(root: &Path, log: &Path, lines: &[u8]) -> Result<()> {
+        record_steps(root, log, &[&|| append(log, lines)])
     }
 
     #[test]
     fn a_metal_log_contributes_only_the_clients_lines_from_the_window() {
-        // The window opens inside the process ID or the values of batch 423 and closes in batch 603.
-        for cut in [34, 150] {
+        // The window opens inside batch 423 and closes inside batch 603. Try the date, the process
+        // name, the process ID, the thread ID, the values and the missing line break.
+        let length = batch(48887, 423, "15.01").len();
+        for cut in [10, 26, 34, 42, 150, length - 1] {
             let tmp = prepare(Collector::MetalHud);
             let root = tmp.path().join("input");
             let visit = root.join("01-cinnabar-vista_12");
@@ -571,7 +651,7 @@ mod tests {
         let root = tmp.path().join("input");
         let visit = root.join("01-cinnabar-vista_12");
         let log = tmp.path().join("game.log");
-        let missing = tail_metal_log(&log, 48887, &|| {}, &mut vec![]).unwrap_err();
+        let missing = record_steps(&root, &log, &[]).unwrap_err();
         assert!(missing.to_string().contains("--metal-log"));
         fs::write(&log, batch(48887, 423, "16.69")).unwrap();
         let gap = batch(48887, 483, "16.53") + &batch(48887, 604, "16.66");
@@ -580,9 +660,133 @@ mod tests {
             assert!(!visit.join("metal.log").exists());
             assert_eq!(fs::read_dir(&visit).unwrap().count(), 1);
         }
-        let truncate = || fs::write(&log, "").unwrap();
-        let error = tail_metal_log(&log, 48887, &truncate, &mut vec![]).unwrap_err();
-        assert!(error.to_string().contains("truncated"));
+        // The opening line never ends, so nothing in the window is whole.
+        let line = batch(48887, 483, "16.53");
+        append(&log, &line[..10]);
+        assert!(tail(&root, &log, &line.as_bytes()[10..line.len() - 1]).is_err());
+        assert!(!visit.join("metal.log").exists());
+    }
+
+    #[test]
+    fn a_metal_log_line_may_arrive_in_pieces() {
+        let tmp = prepare(Collector::MetalHud);
+        let root = tmp.path().join("input");
+        let log = tmp.path().join("game.log");
+        fs::write(&log, "started\n").unwrap();
+        let lines = batch(48887, 483, "16.53") + &batch(48887, 543, "16.70");
+        let (a, rest) = lines.split_at(34);
+        let (b, c) = rest.split_at(700);
+        record_steps(
+            &root,
+            &log,
+            &[&|| append(&log, a), &|| append(&log, b), &|| {
+                append(&log, c)
+            }],
+        )
+        .unwrap();
+        let saved = fs::read_to_string(root.join("01-cinnabar-vista_12/metal.log")).unwrap();
+        assert_eq!(saved, lines);
+    }
+
+    #[test]
+    fn a_metal_log_truncated_during_capture_fails_even_after_it_grows_back() {
+        let tmp = prepare(Collector::MetalHud);
+        let root = tmp.path().join("input");
+        let log = tmp.path().join("game.log");
+        let old = batch(48887, 423, "16.69");
+        let lost = || append(&log, batch(48887, 483, "16.53"));
+        let regrown: String = (0..4)
+            .map(|i| batch(48887, 543 + i * 60, "16.70"))
+            .collect();
+        let empty = || fs::write(&log, "").unwrap();
+        let regrow = || append(&log, &regrown);
+        let both = || fs::write(&log, &regrown).unwrap();
+        // A plain `>` redirect keeps its own offset, so its next write leaves a hole of zeros.
+        let hole = || {
+            let mut file = File::options().write(true).open(&log).unwrap();
+            let end = file.metadata().unwrap().len();
+            file.set_len(0).unwrap();
+            file.seek(SeekFrom::Start(end)).unwrap();
+            file.write_all(regrown.as_bytes()).unwrap();
+        };
+        let cases: [&[&dyn Fn()]; 5] = [
+            &[&lost, &empty],
+            &[&lost, &empty, &regrow],
+            &[&lost, &both],
+            &[&both],
+            &[&lost, &hole],
+        ];
+        for (i, steps) in cases.into_iter().enumerate() {
+            fs::write(&log, &old).unwrap();
+            let error = record_steps(&root, &log, steps).expect_err(&format!("case {i}"));
+            assert!(error.to_string().contains("truncated"), "case {i}: {error}");
+            assert!(!root.join("01-cinnabar-vista_12/metal.log").exists());
+        }
+    }
+
+    #[test]
+    fn a_metal_log_replaced_during_capture_fails() {
+        let tmp = prepare(Collector::MetalHud);
+        let root = tmp.path().join("input");
+        let log = tmp.path().join("game.log");
+        let rotated = tmp.path().join("game.log.1");
+        let start = || append(&log, batch(48887, 483, "16.53"));
+        let rotate = || fs::rename(&log, &rotated).unwrap();
+        // Same bytes at the same offsets, so only the file's identity differs.
+        let swap = || {
+            rotate();
+            fs::copy(&rotated, &log).unwrap();
+            append(&log, batch(48887, 543, "16.70"));
+        };
+        for steps in [[&start as &dyn Fn(), &rotate], [&start, &swap]] {
+            fs::write(&log, batch(48887, 423, "16.69")).unwrap();
+            let error = record_steps(&root, &log, &steps).unwrap_err();
+            assert!(error.to_string().contains("replaced"), "{error}");
+            assert!(!root.join("01-cinnabar-vista_12/metal.log").exists());
+        }
+    }
+
+    #[test]
+    fn a_failed_observation_write_withdraws_the_capture_and_allows_a_retry() {
+        for (host, file, script) in [
+            (
+                Collector::MetalHud,
+                "metal.log",
+                "echo 'metal-HUD: 1,2,3,4,5'",
+            ),
+            (
+                Collector::Presentmon,
+                "presentmon.csv",
+                r#"while [ "$1" != --output_file ]; do shift || exit 4; done
+printf 'FrameType,MsBetweenPresents\nApplication,12\n' > "$2""#,
+            ),
+        ] {
+            let tmp = prepare(host);
+            let root = tmp.path().join("input");
+            let visit = root.join("01-cinnabar-vista_12");
+            let observation = visit.join("observation.json");
+            let original = fs::read(&observation).unwrap();
+            // A directory in its place stops the save for every user, including root.
+            let mut blocked = Command::new("sh");
+            blocked
+                .args([
+                    "-c",
+                    &format!("rm observation.json; mkdir observation.json; {script}"),
+                    "collector",
+                ])
+                .current_dir(&visit);
+            assert!(record_with(&root, 1, 42, host, Source::Tool(blocked)).is_err());
+            assert!(!visit.join(file).exists());
+            assert_eq!(fs::read_dir(&visit).unwrap().count(), 1);
+
+            fs::remove_dir(&observation).unwrap();
+            fs::write(&observation, original).unwrap();
+            record_with(&root, 1, 42, host, fake(script)).unwrap();
+            assert!(visit.join(file).is_file());
+            let obs: Observation = read_json(&observation).unwrap();
+            assert!(obs.wall_ms.is_some());
+            assert_eq!(fs::read_dir(&visit).unwrap().count(), 2);
+        }
     }
 
     #[test]
