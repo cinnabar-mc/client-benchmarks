@@ -4,7 +4,7 @@ Founded by Cinnabar developers; open MIT/Apache-2.0 methodology & adapters — P
 
 The Cinnabar team also maintains [Unastar](https://github.com/cinnabar-mc/axolotl-stack). V1 pins [commit `5713269f69`](https://github.com/cinnabar-mc/axolotl-stack/commit/5713269f69409b988ee4284addf908ae8dc11448) from `feat/v70-protocol`. The full revision is in [suite.toml](suites/v1/suite.toml).
 
-Compare shipping Cinnabar, Perlin and Retail Bedrock clients on one machine against local Unastar 1.26.70 over NetherNet. External frame intervals decide the result. A Cinnabar performance report can explain a slow visit without contributing a single frame to its score.
+Compare shipping Cinnabar and Perlin clients, and optionally Retail Bedrock, on one machine against local Unastar 1.26.70 over NetherNet. External frame intervals decide the result. A Cinnabar performance report can explain a slow visit without contributing a single frame to its score.
 
 **Local scaffold.** The CLI plans visits, records a selected Windows or macOS process, imports external traces on three operating systems, checks evidence and writes offline reports. Operators supply clients, a pinned server, world snapshots and optical observations. Automatic world construction, rail execution, screenshot analysis, server load generation and public verification are pending. No live result is claimed.
 
@@ -26,7 +26,7 @@ Open the [fictional Windows RX 570 report](examples/windows-rx570.synthetic.html
 
 ## First capture
 
-Follow the [Windows and Mac mini runbook](SPIKE.md). Start with one static scene. For the entire catalog, run `client-benchmarks plan`. Select a subset with `--scenes vista_12,armor_200`, clients with `--clients cinnabar,perlin,retail`, and a profile with `--profile competitive-1440p-v1`. The default is `competitive-1080p-v1`.
+Follow the [Windows and Mac mini runbook](SPIKE.md). Start with one static scene. For the entire catalog, run `client-benchmarks plan`. It compares Cinnabar and Perlin. Where Retail Bedrock is installed, include it with `--with-retail` or `--clients cinnabar,perlin,retail`. Select a subset with `--scenes vista_12,armor_200` and a profile with `--profile competitive-1440p-v1`. The default profile is `competitive-1080p-v1`.
 
 - [Methodology](METHODOLOGY.md) defines visit order, scene tracks, statistics and server workloads.
 - [Privacy](PRIVACY.md) lists fields retained in a bundle. [Threat model](THREAT-MODEL.md) explains what local checks establish.

@@ -5,7 +5,7 @@ Use a trusted release of each client and the same local snapshot for every visit
 ## Prepare one host
 
 1. Check `unastar --capabilities` for 1.26.70 and NetherNet. Independently check the Unastar build against the revision printed by `client-benchmarks doctor`. The capability line cannot establish a commit.
-2. Generate the plan below. It creates a loopback server configuration under `input/server`, private recording folders, a settings target and the census specification. Restore the prepared world to `input/server/worlds/default` and provide its required local data. An empty world is useful for testing connection and capture only.
+2. Generate the plan below. It compares Cinnabar and Perlin by default. It creates a loopback server configuration under `input/server`, private recording folders, a settings target and the census specification. Restore the prepared world to `input/server/worlds/default` and provide its required local data. An empty world is useful for testing connection and capture only.
 3. In a second terminal, run `cd input/server` then `unastar`. Leave it running. In the original terminal run `client-benchmarks doctor --probe` and connect to `127.0.0.1:19132`. After joining, run `op <player-name>` in the local Unastar console for the connected test player. Keep `allow_cheats = true`. Operator permission is required for `/camera`. Confirm each client follows the printed pose. The probe checks only the TCP listener.
 4. Record Cinnabar, Perlin, Perlin, Cinnabar in that order. Restore the scene and reset caches consistently. Put the player anchor near the subjects, set the printed pose, verify the actual profile and take the untimed census. Start with the static `vista_12` overlook. Hide the HUD for the calibration image. The CLI programs no actors and sends no camera packets.
 5. Follow the plan’s timed HUD setting. Show the in-game HUD for `hud_ui` and `armor_200` and hide it for all other scenes. Start each capture after the 30 s warmup. Keep the client focused for the entire 60 s capture. Use a second terminal over SSH, a delayed command or a second operator. For a delayed command, refocus before the warmup begins.
@@ -15,7 +15,7 @@ Use a trusted release of each client and the same local snapshot for every visit
 Put the [PresentMon console application](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md) version 2.3 or newer on PATH as `PresentMon.exe`. Use PowerShell with permission to collect ETW events.
 
 ```powershell
-client-benchmarks plan --collector presentmon --clients cinnabar,perlin --scenes vista_12 --out input
+client-benchmarks plan --collector presentmon --scenes vista_12 --out input
 Get-Process | Where-Object MainWindowTitle | Select-Object Id, ProcessName
 $visit = 1
 $clientPid = [int](Read-Host 'Game process ID')
@@ -30,7 +30,7 @@ Repeat the capture block with visit 2, 3 and 4 and the current game PID. Use the
 Use a native Metal build for each measured client. Confirm each build is available first. A single available client can exercise capture and inspection with the other slots missing. It cannot yield a paired result.
 
 ```sh
-client-benchmarks plan --collector metal_hud --clients cinnabar,perlin --scenes vista_12 --out input
+client-benchmarks plan --collector metal_hud --scenes vista_12 --out input
 printf 'Path to game executable inside the app bundle: '
 read -r game
 MTL_HUD_ENABLED=1 MTL_HUD_LOG_ENABLED=1 CINNABAR_ASYNC_PRESENT=0 "$game" > input/game.log 2>&1 &
@@ -82,4 +82,4 @@ client-benchmarks report session.cbench.zip --out session.html
 
 After the static spike, use a fresh `armor_200` plan to exercise the tag limit. Calibrate with the HUD hidden, then show it for the nametag census and keep it visible during capture. Keep all 200 armored actors swinging within 48 blocks. Record actual visible counts. A client showing 128 of 200 tags is `Unmatched`.
 
-Repeat with a fresh plan and `--clients cinnabar,perlin,retail` for the Windows three-client check. Validate that deliberately changing FOV, render scale or required actor counts on a copy withholds that scene. Keep the original recordings intact.
+Where Retail Bedrock is installed, repeat with a fresh plan and `--with-retail` (or `--clients cinnabar,perlin,retail`) for the Windows three-client check. Follow the printed visit order. Validate that deliberately changing FOV, render scale or required actor counts on a copy withholds that scene. Keep the original recordings intact.
