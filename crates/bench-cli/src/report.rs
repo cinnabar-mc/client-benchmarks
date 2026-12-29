@@ -360,20 +360,26 @@ fn specialty_tables(out: &mut String, r: &Reduction) -> std::fmt::Result {
                 out.push_str("No qualifying speed");
             }
             out.push_str("</summary><div class=scroll><table><thead><tr><th>Blocks/s<th>Demand/s<th>Visible/s<th>Complete<th>p99 visible ms<th>p99 frame ms<th>Hitches<th>Status</thead><tbody>");
-            let mut blocked = false;
+            let mut blocked = None;
             for step in &ladder.steps {
                 let status = if step.frames.is_none() {
                     "Withheld"
                 } else if step.server_limited {
                     "Server limited"
-                } else if blocked {
-                    "Lower speed failed"
+                } else if let Some(reason) = blocked {
+                    reason
                 } else if step.sustainable {
                     "Sustained"
                 } else {
                     "Below target"
                 };
-                blocked |= !step.sustainable;
+                if !step.sustainable && blocked.is_none() {
+                    blocked = Some(if step.frames.is_none() {
+                        "Lower speed withheld"
+                    } else {
+                        "Lower speed failed"
+                    });
+                }
                 write!(
                     out,
                     "<tr><td>{}<td>{}<td>{}<td>{}<td>{}<td>{}<td>{}<td>{status}",
@@ -409,4 +415,21 @@ fn missing_flight_capture_displays_withheld() {
     visit.observation = Observation::default();
     let html = html(&b).unwrap();
     assert_eq!(html.matches("<td>Withheld").count(), 2);
+    assert_eq!(html.matches("<td>Lower speed withheld").count(), 4);
+    assert!(!html.contains("Lower speed failed"));
+}
+
+#[test]
+fn lag_only_blocks_higher_speeds_for_the_affected_client() {
+    let mut b = crate::demo::build().unwrap();
+    let visit = b
+        .manifest
+        .visits
+        .iter_mut()
+        .find(|v| v.slot.speed_bps == Some(32))
+        .unwrap();
+    visit.observation.flight.as_mut().unwrap().p99_visible_ms = 2000;
+    let html = html(&b).unwrap();
+    assert_eq!(html.matches("<td>Lower speed failed").count(), 2);
+    assert!(!html.contains("Lower speed withheld"));
 }

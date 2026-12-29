@@ -564,15 +564,48 @@ fn exact_three_percent_is_a_win_in_both_directions() {
 #[test]
 fn near_full_disc_cannot_hide_most_of_the_demand() {
     let mut m = workload(Scene::Fly96);
-    m.visits[0]
-        .observation
-        .flight
-        .as_mut()
-        .unwrap()
-        .visible_columns = 101;
-    let r = m.reduce().unwrap();
-    assert!(r.visits[0].gate.issues.contains(&Issue::FlightEvidence));
-    assert!(!r.flights[0].steps[0].sustainable);
+    for complete in [9900, 9960] {
+        let flight = m.visits[0].observation.flight.as_mut().unwrap();
+        flight.min_complete_bp = complete;
+        flight.visible_columns = 101;
+        let r = m.reduce().unwrap();
+        assert!(r.visits[0].gate.issues.contains(&Issue::FlightEvidence));
+        assert!(!r.flights[0].steps[0].sustainable);
+    }
+}
+#[test]
+fn two_seconds_of_lag_cannot_disqualify_the_faster_client() {
+    for scene in [Scene::Fly96, Scene::Fly64] {
+        let mut m = workload(scene);
+        let strip = 2 * u32::from(scene.rail().render_distance) + 1;
+        for v in &mut m.visits {
+            if v.slot.client == Client::Perlin && v.slot.speed_bps == Some(32) {
+                // Two seconds at 32 blocks/s leaves four leading strips unseen.
+                let f = v.observation.flight.as_mut().unwrap();
+                f.visible_columns -= 4 * strip;
+                f.min_complete_bp = ((strip - 4) * 10_000 / strip) as u16;
+                f.p99_visible_ms = 2000;
+            }
+        }
+        let r = m.reduce().unwrap();
+        assert_eq!(r.flights[0].max_sustainable_bps, Some(256), "{scene:?}");
+        assert_eq!(r.flights[1].max_sustainable_bps, None);
+        assert!(r.visits.iter().all(|v| v.gate.outcome == RunOutcome::Valid));
+    }
+}
+#[test]
+fn partial_final_disc_gets_a_full_disc_loss_allowance() {
+    let mut m = workload(Scene::Fly96);
+    // At 64 blocks/s, 46,320 columns span two discs. At 99%, allow 744 misses plus one strip.
+    for (visible, outcome) in [(45_383, RunOutcome::Valid), (45_382, RunOutcome::Invalid)] {
+        m.visits[4]
+            .observation
+            .flight
+            .as_mut()
+            .unwrap()
+            .visible_columns = visible;
+        assert_eq!(m.reduce().unwrap().visits[4].gate.outcome, outcome);
+    }
 }
 #[test]
 fn crossing_a_chunk_edge_allows_one_strip_of_rounding() {
@@ -625,6 +658,10 @@ fn missing_flight_observations_cannot_prove_a_server_limit() {
 fn calibration_and_tag_census_use_distinct_hud_states() {
     let spec: toml::Value =
         toml::from_str(include_str!("../../../suites/v1/optical-census.toml")).unwrap();
+    assert_eq!(
+        spec.get("timed_hud_visible").and_then(toml::Value::as_bool),
+        Some(false)
+    );
     assert_eq!(
         spec.get("calibration_hud_visible")
             .and_then(toml::Value::as_bool),

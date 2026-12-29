@@ -339,8 +339,8 @@ fn record_with(
         );
     }
     obs.wall_ms = Some(wall);
-    fs::write(observations, serde_json::to_vec_pretty(&obs)?)?;
     fs::hard_link(&pending, &output).context("could not publish capture")?;
+    fs::write(observations, serde_json::to_vec_pretty(&obs)?)?;
     println!("Recorded {wall} ms. Check the observation and copy any Cinnabar report now.");
     Ok(())
 }
@@ -391,6 +391,23 @@ mod tests {
         .unwrap();
         assert!(visit.join("metal.log").exists());
     }
+    #[test]
+    fn publishing_a_conflicting_capture_leaves_the_observation_untouched() {
+        let tmp = prepare(Collector::MetalHud);
+        let root = tmp.path().join("input");
+        let visit = root.join("01-cinnabar-vista_12");
+        let observation = visit.join("observation.json");
+        let original = fs::read(&observation).unwrap();
+        let mut cmd = fake("echo competing > metal.log && echo 'metal-HUD: 1,2,3,4,5'");
+        cmd.current_dir(&visit);
+        assert!(record_with(&root, 1, 42, Collector::MetalHud, cmd).is_err());
+        assert_eq!(
+            fs::read_to_string(visit.join("metal.log")).unwrap(),
+            "competing\n"
+        );
+        assert_eq!(fs::read(observation).unwrap(), original);
+    }
+
     #[test]
     fn a_metal_preamble_alone_cannot_commit_a_recording() {
         let tmp = prepare(Collector::MetalHud);

@@ -14,13 +14,18 @@ pub struct FlightObservation {
 impl FlightObservation {
     /// The initial and final positions can straddle one extra or one fewer column strip.
     pub(crate) fn plausible(self, rd: u16, speed: u16, wall_ms: u32) -> bool {
+        if self.min_complete_bp > 10_000 || self.visible_columns == 0 {
+            return false;
+        }
         let strip = 2 * u64::from(rd) + 1;
+        let disc = strip * strip;
         let demand = strip * u64::from(speed) * u64::from(wall_ms);
-        let visible = u64::from(self.visible_columns);
+        // Completeness covers the whole disc, even when demand replaces only part of it.
+        let discs = demand.div_ceil(16_000 * disc);
+        let misses = discs * disc * u64::from(10_000 - self.min_complete_bp) / 10_000;
+        let lower = (demand / 16_000).saturating_sub(misses + strip);
         let upper = demand.div_ceil(16_000) + strip;
-        let lower =
-            (demand / 16_000 * u64::from(self.min_complete_bp) / 10_000).saturating_sub(strip);
-        self.min_complete_bp <= 10_000 && visible > 0 && (lower..=upper).contains(&visible)
+        (lower..=upper).contains(&u64::from(self.visible_columns))
     }
 }
 

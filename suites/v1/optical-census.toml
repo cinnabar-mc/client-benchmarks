@@ -1,6 +1,8 @@
-# Untimed at static noon, no fog or weather. Coordinates relative to camera.
+# In-game HUD. Show it only during the separate nametag census.
+timed_hud_visible = false
 calibration_hud_visible = false
 nametag_hud_visible = true
+# Untimed at static noon, no fog or weather. Coordinates relative to camera.
 # Minimum width of each overhang, gap and stair feature, in suite detail_chunks order.
 detail_unit_blocks = [1, 2, 4, 6]
 pose = [0, 80, 0]
