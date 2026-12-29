@@ -1,0 +1,51 @@
+# Methodology v1
+
+Founded by Cinnabar developers; open MIT/Apache-2.0 methodology & adapters — Perlin and community contributors invited to own their adapters.
+
+## Sessions
+
+Run shipping builds on the same host, OS, driver, display, collector, power policy and local server. Record build identifiers privately. The [suite](suites/v1/suite.toml) pins the Unastar revision, Bedrock version, loopback endpoint and transport. Restore an identical prepared world and fixed weather, time, player anchor and camera state before each visit. A seed alone cannot reproduce built scenery.
+
+Choose scenes and clients before measuring. Two clients use ABBA. Three use the cyclic Latin square ABC, BCA, CAB. Each scene and each flight speed gets the whole sequence. Keep failed visits in place. Warm up 30 s, then measure 60 s with the specified camera rail. Joins instead start on connect, record `join_ms` to the first playable, visible frame and retain the full first minute. Cold joins restart with empty session caches. Warm joins reconnect. Neither determines FPS wins.
+
+[Scene files](suites/v1/scenes) specify the workload and render distance. [Profiles](profiles) lock output size, vertical FOV, sampling, render scale, VSync, frame cap, shaders, dynamic resolution and frame generation. The declared entity cap is the larger of the profile floor and required actor or item count. Confirm the granted distance separately. Full detail requires Far Terrain and Perlin's `streamingMemoryGuard` off.
+
+## Optical parity
+
+Use the [fiducials](suites/v1/optical-census.toml) outside the timed window. Keep images private. Record observed FOV, scale, MSAA and the minimum visible actors, nametags, dropped items and particles across the fixed poses. Keep armored humanoids swinging continuously with all actors within 48 blocks. For TNT count before detonation. Record distance and detail booleans in the suite's probe order (8, 32, 64, 95 chunks). Every in-range silhouette must appear. Full detail additionally requires the overhang, one-block gap and stairs at each in-range probe.
+
+At RD 96, `vista_96_full` and `vista_96_lod` are separate. Only the LOD table allows reduced detail. Record `image_diff_bp` as 10,000 × mean absolute RGB channel error / 255 against the matched full-detail reference at the same pose, rounded to the nearest integer. Use the worst visit. The reference and image measurement are operator-supplied.
+
+- **Valid** means the submitted evidence passes the local gates.
+- **Unmatched** includes missing parity evidence, wrong settings, missing probes, lost focus or a draw shortfall strictly greater than 1%. The visit log retains measured counts.
+- **Invalid** includes missing traces, generated frames, suspect timing, replays and malformed workload evidence. Malformed files fail import. A non-native PresentMon FrameType fails import even when declared counters say zero.
+
+Withhold an entire affected scene or flight speed from comparison. Server qualification, provenance and optical parity are independent.
+
+## External measurement
+
+Use [PresentMon](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md) `MsBetweenPresents` on Windows, [MangoHud](https://github.com/flightlessmango/MangoHud/blob/master/src/logging.cpp) `frametime` at zero log interval on Linux or consecutive [Metal HUD](https://developer.apple.com/documentation/xcode/monitoring-your-metal-apps-graphics-performance) present intervals on macOS. Count every present interval including dropped presents. A missing or zero first PresentMon interval is a baseline. Never substitute reported FPS, GPU cost, display refresh or packet arrival. Keep collectors and operating systems separate.
+
+For N intervals in milliseconds, average FPS is N divided by the summed seconds. Sort intervals. Median averages the two central observations for even N. p95, p99 and p99.9 use nearest rank, the ceiling of N times the quantile. Report maximum. A low is 1,000 divided by the mean of the slowest fraction, rounding the number of frames up. Report 1% always and 0.1% only from 10,000 frames. A hitch exceeds **both** twice the median and 33 ms. Report count and rate per measured minute.
+
+Pool intervals within a client and scene for descriptive statistics. To declare a win, every visit-average FPS of one client must exceed every visit-average FPS of the other, and its median must be at least 1.03 times the other's. Otherwise call a tie. Compare every pair, list all losses, and never collapse results into one overall score.
+
+## Flights
+
+Each `fly_32`, `fly_64` and `fly_96` sequence uses 32, 64, 128 and 256 blocks/s. Move the hidden player with the camera. Reset client caches before each run and use equivalent fresh strips. Demand in new columns/s is `(2 × RD + 1) × speed / 16`. RD 96 demands 1,544 at 128 blocks/s and 3,088 at 256.
+
+Prequalify the server separately against the same workload. Measure visibility optically via location-coded column markers and synchronized demand timestamps. Packet receipt is insufficient. For each visit supply the following `flight` object using real readings.
+
+```json
+{"server_columns_per_s": 4000, "visible_columns": 92000, "min_complete_bp": 9930, "p99_visible_ms": 880}
+```
+
+Count each newly demanded column once when it first becomes visible. Exclude the initial disc. Use the minimum visible fraction across sampled discs in basis points and nearest-rank p99 demand-to-visible latency. Include overdue columns as misses. If any visit lacks twice the required server capacity, mark the speed `server_limited` and withhold it. Otherwise require every visit of that client to sustain at least 99% completeness and p99 at most 1,000 ms. Report the maximum passing speed and its lowest measured visible columns/s, plus frame p99 and hitches per step. Flight results never decide FPS wins.
+
+## Server workloads
+
+`client-benchmarks server` prints [server.toml](suites/v1/server.toml). Pass one result JSON to validate and reduce independent measurements. Keep the 64-bit seed exact. Retain peak RSS in bytes, wall and summed worker CPU milliseconds, lighting, save-to-tmpfs and entity-spawning flags. Compare only identical finish lines.
+
+- `gen_101` and `gen_301` end after 10,201 and 90,601 chunks respectively. `gen_bds` is the reference generation case. Supply 7,500 parity comparisons and the number of exact matches. Report 100 × matches / 7,500, chunks per wall second and chunks per CPU second. See the [synthetic record](examples/server-gen-101.synthetic.json).
+- `stream_stored` and `stream_fresh` count streamed chunks separately. `spread_100` requires 100 players. `mobs` uses 500, 1,000 or 2,000 mobs.
+- `tnt_10164` measures a 22 × 21 × 22 cube. Include `worst_tick_ms` and the `tnt` object's `dimensions`, `blocks_destroyed`, `leftover_tnt` and `total_clear_ms`. Never treat leftovers as successful clearance.
