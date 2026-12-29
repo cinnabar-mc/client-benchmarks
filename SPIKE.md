@@ -8,7 +8,7 @@ Use a trusted release of each client and the same local snapshot for every visit
 2. Generate the plan below. It creates a loopback server configuration under `input/server`, private recording folders, a settings target and the census specification. Restore the prepared world to `input/server/worlds/default` and provide its required local data. An empty world is useful for testing connection and capture only.
 3. In a second terminal, run `cd input/server` then `unastar`. Leave it running. In the original terminal run `client-benchmarks doctor --probe` and connect to `127.0.0.1:19132`. After joining, run `op <player-name>` in the local Unastar console for the connected test player. Keep `allow_cheats = true`. Operator permission is required for `/camera`. Confirm each client follows the printed pose. The probe checks only the TCP listener.
 4. Record Cinnabar, Perlin, Perlin, Cinnabar in that order. Restore the scene and reset caches consistently. Put the player anchor near the subjects, set the printed pose, verify the actual profile and take the untimed census. Start with the static `vista_12` overlook. Hide the HUD for the calibration image. The CLI programs no actors and sends no camera packets.
-5. Hide the in-game HUD for every timed window, including `armor_200`. Start each capture after the 30 s warmup. Keep the client focused for the entire 60 s capture. Use a second terminal over SSH, a delayed command or a second operator. For a delayed command, refocus before the warmup begins.
+5. Follow the plan’s timed HUD setting. Show the in-game HUD for `hud_ui` and `armor_200` and hide it for all other scenes. Start each capture after the 30 s warmup. Keep the client focused for the entire 60 s capture. Use a second terminal over SSH, a delayed command or a second operator. For a delayed command, refocus before the warmup begins.
 
 ## Windows RX 570
 
@@ -76,6 +76,6 @@ client-benchmarks reduce session.cbench.zip > session.json
 client-benchmarks report session.cbench.zip --out session.html
 ```
 
-After the static spike, use a fresh `armor_200` plan to exercise the tag limit. Calibrate with HUD hidden, then enable it for the separate nametag census. Keep all 200 armored actors swinging within 48 blocks. Record actual visible counts. A client showing 128 of 200 tags is `Unmatched`.
+After the static spike, use a fresh `armor_200` plan to exercise the tag limit. Calibrate with the HUD hidden, then show it for the nametag census and keep it visible during capture. Keep all 200 armored actors swinging within 48 blocks. Record actual visible counts. A client showing 128 of 200 tags is `Unmatched`.
 
 Repeat with a fresh plan and `--clients cinnabar,perlin,retail` for the Windows three-client check. Validate that deliberately changing FOV, render scale or required actor counts on a copy withholds that scene. Keep the original recordings intact.

@@ -102,10 +102,7 @@ pub fn plan(plan: &Plan, out: Option<&Path>) -> Result<()> {
                 &plan.profile.settings(scene),
             )?;
         }
-        fs::write(
-            dir.join("optical-census.toml"),
-            include_str!("../../../suites/v1/optical-census.toml"),
-        )?;
+        fs::write(dir.join("optical-census.toml"), OPTICAL_CENSUS_TOML)?;
     }
     println!(
         "Unastar {} @ {} · {} · {} · {}",
@@ -125,6 +122,12 @@ pub fn plan(plan: &Plan, out: Option<&Path>) -> Result<()> {
         if last != Some((slot.scene, slot.speed_bps)) {
             let rail = slot.scene.rail();
             println!("\n{} · {}", slot.scene.name(), rail.description);
+            let hud = if slot.scene.timed_hud_visible() {
+                "visible"
+            } else {
+                "hidden"
+            };
+            println!("Timed HUD · {hud}");
             println!(
                 "Track {:?} · RD {} · {} actors · {} name tags · {} items · {} particles",
                 rail.track,

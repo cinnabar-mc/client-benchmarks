@@ -655,13 +655,15 @@ fn missing_flight_observations_cannot_prove_a_server_limit() {
     );
 }
 #[test]
-fn calibration_and_tag_census_use_distinct_hud_states() {
-    let spec: toml::Value =
-        toml::from_str(include_str!("../../../suites/v1/optical-census.toml")).unwrap();
-    assert_eq!(
-        spec.get("timed_hud_visible").and_then(toml::Value::as_bool),
-        Some(false)
-    );
+fn timed_hud_depends_on_the_scene_and_census_states_stay_fixed() {
+    let spec: toml::Value = toml::from_str(OPTICAL_CENSUS_TOML).unwrap();
+    for &scene in Scene::ALL {
+        assert_eq!(
+            scene.timed_hud_visible(),
+            matches!(scene, Scene::HudUi | Scene::Armor200),
+            "{scene:?}"
+        );
+    }
     assert_eq!(
         spec.get("calibration_hud_visible")
             .and_then(toml::Value::as_bool),

@@ -219,6 +219,21 @@ scenes! {
     DenseBase => "dense_base",
 }
 
+pub const OPTICAL_CENSUS_TOML: &str = include_str!("../../../suites/v1/optical-census.toml");
+
+impl Scene {
+    /// The timed in-game HUD state is independent of the untimed census.
+    pub fn timed_hud_visible(self) -> bool {
+        #[derive(Deserialize)]
+        struct HudSpec {
+            timed_hud_visible_scenes: Vec<Scene>,
+        }
+        static HUD: LazyLock<HudSpec> =
+            LazyLock::new(|| toml::from_str(OPTICAL_CENSUS_TOML).expect("bundled optical census"));
+        HUD.timed_hud_visible_scenes.contains(&self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Track {

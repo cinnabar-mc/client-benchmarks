@@ -1,5 +1,5 @@
-# In-game HUD. Show it only during the separate nametag census.
-timed_hud_visible = false
+# Hide the in-game HUD during timed captures except in these scenes.
+timed_hud_visible_scenes = ["hud_ui", "armor_200"]
 calibration_hud_visible = false
 nametag_hud_visible = true
 # Untimed at static noon, no fog or weather. Coordinates relative to camera.
