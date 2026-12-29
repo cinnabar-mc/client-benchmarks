@@ -50,6 +50,10 @@ enum Command {
         visit: u16,
         #[arg(long)]
         pid: u32,
+        /// Read Metal HUD lines appended to the game's redirected stdout and stderr file instead of
+        /// /usr/bin/log. Needed on macOS 27, which redacts them there.
+        #[arg(long, value_name = "PATH")]
+        metal_log: Option<PathBuf>,
     },
     /// Import completed external captures from a plan directory.
     Run {
@@ -149,7 +153,12 @@ fn main() -> Result<()> {
                 out.as_deref(),
             )?;
         }
-        Command::Capture { input, visit, pid } => adapters::record(&input, visit, pid, native()?)?,
+        Command::Capture {
+            input,
+            visit,
+            pid,
+            metal_log,
+        } => adapters::record(&input, visit, pid, native()?, metal_log.as_deref())?,
         Command::Run {
             input,
             out,

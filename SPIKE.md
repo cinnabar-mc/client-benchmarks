@@ -33,19 +33,23 @@ Use a native Metal build for each measured client. Confirm each build is availab
 client-benchmarks plan --collector metal_hud --clients cinnabar,perlin --scenes vista_12 --out input
 printf 'Path to game executable inside the app bundle: '
 read -r game
-MTL_HUD_ENABLED=1 MTL_HUD_LOG_ENABLED=1 "$game" &
+MTL_HUD_ENABLED=1 MTL_HUD_LOG_ENABLED=1 CINNABAR_ASYNC_PRESENT=0 "$game" > input/game.log 2>&1 &
 game_pid=$!
 ```
+
+`CINNABAR_ASYNC_PRESENT=0` affects Cinnabar only. By default Cinnabar renders into an async mailbox and blits to the drawable at the display refresh rate. Metal HUD counts `presentDrawable:` calls, so it would report the refresh rate instead of the render rate. This is not the shipping default, so state it with any result.
 
 After setup, start the delay and refocus the game. Repeat with the correct visit number and the PID of the actual rendering process. Check Activity Monitor if the launcher forks.
 
 ```sh
 visit=1
 sleep 35
-client-benchmarks capture input --visit "$visit" --pid "$game_pid"
+client-benchmarks capture input --visit "$visit" --pid "$game_pid" --metal-log input/game.log
 ```
 
-The wrapper uses `/usr/bin/log stream` filtered by PID and [Metal HUD](https://developer.apple.com/documentation/xcode/monitoring-your-metal-apps-graphics-performance) prefix. Metal reports batches about once per second. Hold the static pose for a full batch before capture and through the last batch. For moving rails, synchronize the start and stop to batch boundaries on every client. The wrapper cannot align animation or trim partial windows. Check consecutive frame indices and elapsed coverage. Retry incomplete or misaligned visits using a fresh plan. An empty stream or preamble alone fails capture and leaves the slot free for retry. The HUD itself may change performance. Compare within this collector only.
+`--metal-log` reads the [Metal HUD](https://developer.apple.com/documentation/xcode/monitoring-your-metal-apps-graphics-performance) lines appended to that file during the 60 s window. It keeps only lines whose `process[pid:thread]` prefix matches `--pid`. Redirect both streams because the HUD writes to stderr in Cinnabar and stdout in Perlin. Without `--metal-log`, the wrapper uses `/usr/bin/log stream` filtered by PID and HUD prefix. macOS 27 replaces the intervals there with `<private>`, which fails capture, so use `--metal-log` on macOS 27 and newer.
+
+Metal reports batches about once per second. Hold the static pose for a full batch before capture and through the last batch. For moving rails, synchronize the start and stop to batch boundaries on every client. The wrapper cannot align animation or trim partial windows. Import checks that each frame index step matches the batch size within two frames, and within about 1% over the trace. Larger gaps and repeated or backward batches fail. It never fills in missing frames. Check elapsed coverage. The HUD prints two decimals, so an interval shown as `0.00` counts as 0.005 ms, its upper bound. A trace with more than 5% of these fails. Retry incomplete or misaligned visits using a fresh plan. An empty stream or preamble alone fails capture and leaves the slot free for retry. The HUD itself may change performance. Compare within this collector only.
 
 ## Linux
 

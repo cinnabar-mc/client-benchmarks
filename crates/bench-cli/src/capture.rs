@@ -160,10 +160,25 @@ fn csv_intervals(
     Ok((ms, Some(metadata)))
 }
 
+const METAL_MARKER: &str = "metal-HUD:";
+
+/// Read the owner of a HUD line from the `process[pid:thread]` prefix that NSLog and `log stream`
+/// write. The outer `None` means the line has no HUD data.
+pub fn metal_line_pid(line: &str) -> Option<Option<u32>> {
+    let (prefix, _) = line.split_once(METAL_MARKER)?;
+    let owner = prefix
+        .split('[')
+        .skip(1)
+        .find_map(|s| s.split_once(':')?.0.parse().ok());
+    Some(owner)
+}
+
 /// Apple emits one line per batch with a frame index, two memory values, then interval/GPU pairs.
 fn metal_intervals(source: impl BufRead) -> Result<Vec<f64>> {
     let mut ms = vec![];
-    let mut next = None;
+    let mut batches = vec![];
+    let mut last = String::new();
+    let mut zeros = 0;
     for line in source.lines() {
         let line = line?;
         if line
@@ -172,30 +187,75 @@ fn metal_intervals(source: impl BufRead) -> Result<Vec<f64>> {
         {
             continue;
         }
-        let Some((_, values)) = line.split_once("metal-HUD:") else {
+        let Some((_, values)) = line.split_once(METAL_MARKER) else {
             continue;
         };
+        ensure!(
+            !values.contains("<private>"),
+            "macOS redacted the Metal HUD intervals as <private> in /usr/bin/log stream. Redirect the game's stdout and stderr to a file and capture with --metal-log <path>"
+        );
+        // macOS 27 logs each batch under both the library and the com.apple.metal.hud subsystem.
+        let values = values.trim();
+        if values == last {
+            continue;
+        }
+        values.clone_into(&mut last);
         let fields: Vec<_> = values.split(',').map(str::trim).collect();
         ensure!(
             fields.len() >= 5 && fields.len() % 2 == 1,
             "incomplete Metal HUD batch"
         );
-        let start = fields[0].parse::<u64>()?;
-        ensure!(
-            next.is_none_or(|n| n == start),
-            "missing or repeated Metal HUD batch"
-        );
         let (pairs, _) = fields[3..].as_chunks::<2>();
-        next = Some(
-            start
-                .checked_add(pairs.len() as u64)
-                .ok_or_else(|| anyhow::anyhow!("frame index overflow"))?,
-        );
+        batches.push((fields[0].parse::<u64>()?, pairs.len() as u64));
         for pair in pairs {
-            ms.push(pair[0].parse::<f64>()?);
+            let interval = pair[0].parse::<f64>()?;
+            // The HUD prints %.2f, so 0.00 means less than 0.005 ms. Use that upper bound, which
+            // can only lower the reported FPS. A printed -0.00 is still a negative interval.
+            ms.push(if interval == 0. && interval.is_sign_positive() {
+                zeros += 1;
+                0.005
+            } else {
+                interval
+            });
         }
     }
+    check_metal_batches(&batches)?;
+    ensure!(
+        zeros * 20 <= ms.len(),
+        "{zeros} of {} Metal HUD intervals are zero",
+        ms.len()
+    );
     Ok(ms)
+}
+
+/// Compare frame index steps with batch sizes, given as `(index, pairs)`. Never fill a gap.
+fn check_metal_batches(batches: &[(u64, u64)]) -> Result<()> {
+    // At high FPS a step can differ from the batch size by up to two frames.
+    const EDGE: u64 = 2;
+    ensure!(
+        batches.windows(2).all(|w| w[0].0 < w[1].0),
+        "repeated or backward Metal HUD batch"
+    );
+    let contiguous = |sizes: &[(u64, u64)]| {
+        let steps = batches.windows(2).map(|w| w[1].0 - w[0].0);
+        let (mut stepped, mut measured) = (0, 0);
+        for (step, &(_, pairs)) in steps.zip(sizes) {
+            if step.abs_diff(pairs) > EDGE {
+                return false;
+            }
+            stepped += step;
+            measured += pairs;
+        }
+        // Edge differences cancel out over a trace. A steady loss above 1% does not.
+        stepped.abs_diff(measured) <= EDGE + measured / 100
+    };
+    // Apple documents the index as the batch's first frame, but macOS 27.3 writes its last.
+    // Hold the whole trace to one meaning.
+    ensure!(
+        contiguous(batches.get(1..).unwrap_or_default()) || contiguous(batches),
+        "missing Metal HUD frames between batches"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -246,8 +306,8 @@ mod tests {
             [16.2, 15.8, 17.1]
         );
         for malformed in [
-            data.replace("14,", "13,"),
-            data.replace("14,", "15,"),
+            data.replace("14,", "12,"),
+            data.replace("14,", "17,"),
             data.replace(",17.1,5", ",17.1"),
         ] {
             assert!(parse(MetalHud, malformed.as_bytes()).is_err());
@@ -266,6 +326,128 @@ Timestamp               Ty Process[PID:TID]
             [15.25, 16.5]
         );
         assert!(parse(MetalHud, preamble.as_bytes()).is_err());
+    }
+    /// Frame indices, batch sizes and memory values come from macOS 27.3 logs on an Apple M6.
+    /// The excerpts keep only the first pair of each batch, so repeat it to the logged size.
+    fn hud(index: u64, pairs: usize, pair: &str) -> String {
+        format!(
+            "2026-12-29 10:12:06.188 cinnabar[48887:44498973] metal-HUD: {index},461.62,1425.11{}\n",
+            format!(",{pair}").repeat(pairs)
+        )
+    }
+    fn perlin(indices: &[u64]) -> String {
+        indices.iter().map(|&i| hud(i, 98, "1.40,1.20")).collect()
+    }
+    fn metal(data: &str) -> Result<Vec<f64>> {
+        parse(MetalHud, data.as_bytes()).map(|c| c.frames.as_ms().to_vec())
+    }
+    const CINNABAR: [(u64, usize, &str); 4] = [
+        (423, 60, "16.69,16.54"),
+        (483, 60, "16.53,16.60"),
+        (543, 60, "16.70,16.50"),
+        (604, 61, "16.66,16.53"),
+    ];
+
+    #[test]
+    fn metal_accepts_an_index_that_ends_each_batch() {
+        let data: String = CINNABAR.iter().map(|&(i, n, p)| hud(i, n, p)).collect();
+        let ms = metal(&data).unwrap();
+        assert_eq!(ms.len(), 241);
+        assert_eq!(
+            [ms[0], ms[60], ms[120], ms[240]],
+            [16.69, 16.53, 16.7, 16.66]
+        );
+        // Batch sizes that vary with frame rate still have to match their own index.
+        let uneven = [(100, 60), (140, 40), (195, 55)].map(|(i, n)| hud(i, n, "9,8"));
+        assert_eq!(metal(&uneven.concat()).unwrap().len(), 155);
+    }
+    #[test]
+    fn metal_accepts_the_documented_first_frame_index_without_mixing_conventions() {
+        let first = [(100, 60), (160, 40), (200, 55)].map(|(i, n)| hud(i, n, "9,8"));
+        assert_eq!(metal(&first.concat()).unwrap().len(), 155);
+        // The first step fits only a first-frame index and the second only a last-frame index.
+        let mixed = [(100, 60), (160, 40), (215, 55)].map(|(i, n)| hud(i, n, "9,8"));
+        assert!(metal(&mixed.concat()).is_err());
+    }
+    #[test]
+    fn metal_allows_batch_edge_jitter_at_high_fps() {
+        for indices in [&[5939, 6037, 6134, 6233][..], &[7115, 7215]] {
+            let ms = metal(&perlin(indices)).unwrap();
+            assert_eq!(ms, vec![1.4; 98 * indices.len()]);
+        }
+        let minute: Vec<_> = (1..=440).map(|i| i * 98 + i % 2).collect();
+        assert_eq!(metal(&perlin(&minute)).unwrap().len(), 440 * 98);
+    }
+    #[test]
+    fn metal_rejects_missing_repeated_and_drifting_batches() {
+        for indices in [
+            &[6134, 6233, 7115, 7215][..],
+            &[5939, 6037, 6233],
+            &[5939, 6040],
+            &[5939, 6034],
+            &[6037, 5939],
+            &[5939, 6037, 5939],
+        ] {
+            assert!(metal(&perlin(indices)).is_err(), "{indices:?}");
+        }
+        // Different measurements under one index are not a duplicate log line.
+        let clash = hud(483, 60, "16.53,16.60") + &hud(483, 60, "16.54,16.60");
+        assert!(metal(&clash).is_err());
+        // Each step is within the edge allowance, but together they lose 2% of the frames.
+        let drifting: Vec<_> = (1..=440).map(|i| i * 100).collect();
+        assert!(metal(&perlin(&drifting)).is_err());
+    }
+    #[test]
+    fn metal_counts_a_line_logged_by_two_subsystems_once() {
+        let twice: String = CINNABAR
+            .iter()
+            .flat_map(|&(i, n, p)| {
+                let line = hud(i, n, p);
+                [
+                    line.replace("] metal", "] (libMTLHud.dylib) metal"),
+                    line.replace("] metal", "] [com.apple.metal.hud:Logging] metal"),
+                ]
+            })
+            .collect();
+        let once: String = CINNABAR.iter().map(|&(i, n, p)| hud(i, n, p)).collect();
+        assert_eq!(metal(&twice).unwrap(), metal(&once).unwrap());
+        assert!(metal(&once.repeat(2)).is_err());
+    }
+    #[test]
+    fn metal_explains_redacted_log_stream_payloads() {
+        let data = "2026-12-29 10:12:07.188 Df cinnabar[48887:2a6fe20] (libMTLHud.dylib) metal-HUD: 483,461.62,1425.11<private>\n2026-12-29 10:12:07.188 Df cinnabar[48887:2a6fe20] [com.apple.metal.hud:Logging] metal-HUD: 483,461.62,1425.11<private>\n";
+        let error = metal(data).unwrap_err().to_string();
+        assert!(
+            error.contains("redacted") && error.contains("--metal-log"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn metal_rounds_a_zero_interval_up_to_its_print_resolution() {
+        let trace = |zeros: usize, pairs: usize| {
+            hud(9, pairs, "0.57,0.41").replacen("0.57,", "0.00,", zeros)
+        };
+        let ms = metal(&trace(11, 3136)).unwrap();
+        assert_eq!(ms.iter().filter(|&&t| t == 0.005).count(), 11);
+        assert_eq!(ms.iter().filter(|&&t| t == 0.57).count(), 3125);
+        assert!(metal(&trace(5, 100)).is_ok());
+        for zeros in [6, 100] {
+            assert!(metal(&trace(zeros, 100)).is_err(), "{zeros}% zeros");
+        }
+        for bad in ["-0.00", "-0.01", "-1", "NaN", "inf", "-inf"] {
+            let data = trace(0, 100).replacen("0.57", bad, 1);
+            assert!(metal(&data).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn zero_intervals_stay_invalid_outside_metal() {
+        let present = format!("MsBetweenPresents\n1\n0.00\n{}", "1\n".repeat(100));
+        assert!(parse(Presentmon, present.as_bytes()).is_err());
+        let mango = format!(
+            "os,cpu,gpu\nx,x,x\nfps,frametime\n9,0.00\n{}",
+            "9,1\n".repeat(100)
+        );
+        assert!(parse(Mangohud, mango.as_bytes()).is_err());
     }
     #[test]
     fn presentmon_baseline_has_no_frame_type() {

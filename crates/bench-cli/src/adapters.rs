@@ -4,7 +4,10 @@ use bench_schema::*;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
+    process::Command,
+    time::{Duration, Instant},
 };
 
 /// The operator drives the shipping build. An adapter can only describe a visit and read post-run evidence.
@@ -245,8 +248,32 @@ pub fn import(root: &Path, attach: bool) -> Result<Bundle> {
     })
 }
 
+/// Where a timed recording comes from.
+enum Source<'a> {
+    Tool(Command),
+    /// A file that already receives the client's stdout and stderr. `wait` lasts one window.
+    Log {
+        path: &'a Path,
+        wait: &'a dyn Fn(),
+    },
+}
+
 /// Time the external tool independently. Leave the collector's raw output in the private input tree.
-pub fn record(root: &Path, visit: u16, pid: u32, host: Collector) -> Result<()> {
+pub fn record(
+    root: &Path,
+    visit: u16,
+    pid: u32,
+    host: Collector,
+    metal_log: Option<&Path>,
+) -> Result<()> {
+    if let Some(path) = metal_log {
+        ensure!(
+            host == Collector::MetalHud,
+            "--metal-log needs the metal_hud collector"
+        );
+        let wait = || std::thread::sleep(Duration::from_secs(SUITE.window_seconds.into()));
+        return record_with(root, visit, pid, host, Source::Log { path, wait: &wait });
+    }
     let executable = match host {
         Collector::Presentmon => "PresentMon.exe",
         Collector::MetalHud => "/usr/bin/log",
@@ -259,8 +286,95 @@ pub fn record(root: &Path, visit: u16, pid: u32, host: Collector) -> Result<()> 
         visit,
         pid,
         host,
-        std::process::Command::new(executable),
+        Source::Tool(Command::new(executable)),
     )
+}
+
+/// Copy the client's HUD lines that were appended while `wait` ran. Return how long it ran.
+fn tail_metal_log(
+    path: &Path,
+    pid: u32,
+    wait: &dyn Fn(),
+    out: &mut impl Write,
+) -> Result<Duration> {
+    let mut log = File::open(path).context("could not open --metal-log")?;
+    let start = log.metadata()?.len();
+    log.seek(SeekFrom::Start(start))?;
+    let opened = Instant::now();
+    wait();
+    let window = opened.elapsed();
+    let appended = log
+        .metadata()?
+        .len()
+        .checked_sub(start)
+        .context("--metal-log was truncated during capture")?;
+    let mut lines = BufReader::new(log.take(appended));
+    let mut line = vec![];
+    let (mut kept, mut others) = (0, 0);
+    // A first line cut after its process ID has no owner and is skipped. An unterminated last line
+    // is still being written, so leave it out.
+    while lines.read_until(b'\n', &mut line)? > 0 && line.ends_with(b"\n") {
+        let text = String::from_utf8_lossy(&line);
+        if let Some(owner) = capture::metal_line_pid(&text) {
+            if owner == Some(pid) {
+                out.write_all(text.as_bytes())?;
+                kept += 1;
+            } else {
+                others += 1;
+            }
+        }
+        line.clear();
+    }
+    ensure!(
+        kept > 0,
+        "--metal-log gained no Metal HUD lines from process {pid} during capture ({others} from other processes)"
+    );
+    Ok(window)
+}
+
+fn run_tool(mut command: Command, host: Collector, pid: u32, pending: &Path) -> Result<Duration> {
+    let pid = pid.to_string();
+    let seconds = SUITE.window_seconds.to_string();
+    match host {
+        Collector::Presentmon => {
+            command
+                .args([
+                    "--track_frame_type",
+                    "--process_id",
+                    &pid,
+                    "--timed",
+                    &seconds,
+                    "--terminate_after_timed",
+                    "--output_file",
+                ])
+                .arg(pending);
+        }
+        Collector::MetalHud => {
+            command
+                .args([
+                    "stream",
+                    "--style",
+                    "compact",
+                    "--level",
+                    "info",
+                    "--process",
+                    &pid,
+                    "--timeout",
+                    &seconds,
+                    "--predicate",
+                    r#"eventMessage CONTAINS "metal-HUD:""#,
+                ])
+                .stdout(File::create_new(pending)?);
+        }
+        Collector::Mangohud => unreachable!("MangoHud logs at launch"),
+    };
+    let start = Instant::now();
+    let status = command
+        .status()
+        .context("external collector could not start")?;
+    let wall = start.elapsed();
+    ensure!(status.success(), "collector failed");
+    Ok(wall)
 }
 
 fn record_with(
@@ -268,9 +382,8 @@ fn record_with(
     visit: u16,
     pid: u32,
     host: Collector,
-    mut command: std::process::Command,
+    source: Source<'_>,
 ) -> Result<()> {
-    use std::time::Instant;
     let plan: Plan = read_json(&root.join("plan.json"))?;
     ensure!(
         plan.collector == host,
@@ -290,49 +403,19 @@ fn record_with(
     ensure!(!output.try_exists()?, "visit already has a capture");
     let temp = tempfile::tempdir_in(&dir)?;
     let pending = temp.path().join(capture_file(host));
-    let pid = pid.to_string();
-    let seconds = SUITE.window_seconds.to_string();
-    match host {
-        Collector::Presentmon => {
-            command
-                .args([
-                    "--track_frame_type",
-                    "--process_id",
-                    &pid,
-                    "--timed",
-                    &seconds,
-                    "--terminate_after_timed",
-                    "--output_file",
-                ])
-                .arg(&pending);
+    println!(
+        "{} · {} s · {}",
+        slot.id(),
+        SUITE.window_seconds,
+        host.name()
+    );
+    let wall = match source {
+        Source::Tool(command) => run_tool(command, host, pid, &pending)?,
+        Source::Log { path, wait } => {
+            tail_metal_log(path, pid, wait, &mut File::create_new(&pending)?)?
         }
-        Collector::MetalHud => {
-            command
-                .args([
-                    "stream",
-                    "--style",
-                    "compact",
-                    "--level",
-                    "info",
-                    "--process",
-                    &pid,
-                    "--timeout",
-                    &seconds,
-                    "--predicate",
-                    r#"eventMessage CONTAINS "metal-HUD:""#,
-                ])
-                .stdout(File::create_new(&pending)?);
-        }
-        Collector::Mangohud => unreachable!("MangoHud logs at launch"),
     };
-    println!("{} · {} s · {}", slot.id(), seconds, host.name());
-    let start = Instant::now();
-    let status = command
-        .status()
-        .context("external collector could not start")?;
-    let wall = u32::try_from(start.elapsed().as_millis())?;
-    drop(command);
-    ensure!(status.success(), "collector failed");
+    let wall = u32::try_from(wall.as_millis())?;
     let captured =
         capture::parse(host, File::open(&pending)?).context("no usable external capture")?;
     if let Some(metadata) = captured.presentmon {
@@ -351,7 +434,6 @@ fn record_with(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     fn prepare(host: Collector) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -365,10 +447,10 @@ mod tests {
         plan(&p, Some(&dir.path().join("input"))).unwrap();
         dir
     }
-    fn fake(script: &str) -> Command {
+    fn fake(script: &str) -> Source<'static> {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script, "collector"]);
-        cmd
+        Source::Tool(cmd)
     }
     #[test]
     fn metal_failures_never_block_a_retry() {
@@ -376,7 +458,7 @@ mod tests {
         let root = tmp.path().join("input");
         let visit = root.join("01-cinnabar-vista_12");
         for cmd in [
-            Command::new(tmp.path().join("absent")),
+            Source::Tool(Command::new(tmp.path().join("absent"))),
             fake("echo failed; exit 1"),
             fake("echo 'metal-HUD: 1,2'"),
         ] {
@@ -401,9 +483,13 @@ mod tests {
         let visit = root.join("01-cinnabar-vista_12");
         let observation = visit.join("observation.json");
         let original = fs::read(&observation).unwrap();
-        let mut cmd = fake("echo competing > metal.log && echo 'metal-HUD: 1,2,3,4,5'");
-        cmd.current_dir(&visit);
-        assert!(record_with(&root, 1, 42, Collector::MetalHud, cmd).is_err());
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "echo competing > metal.log && echo 'metal-HUD: 1,2,3,4,5'",
+        ])
+        .current_dir(&visit);
+        assert!(record_with(&root, 1, 42, Collector::MetalHud, Source::Tool(cmd)).is_err());
         assert_eq!(
             fs::read_to_string(visit.join("metal.log")).unwrap(),
             "competing\n"
@@ -427,6 +513,85 @@ mod tests {
                 .wall_ms
                 .is_none()
         );
+    }
+
+    fn batch(pid: u32, index: u32, interval: &str) -> String {
+        let pairs = format!(",{interval},16.54").repeat(60);
+        format!(
+            "2026-12-29 10:12:07.188 cinnabar[{pid}:44498464] metal-HUD: {index},461.62,1425.11{pairs}\n"
+        )
+    }
+    /// Append `lines` inside the window of a recording of process 48887.
+    fn tail(root: &Path, log: &Path, lines: &[u8]) -> Result<()> {
+        let wait = || {
+            let mut file = File::options().append(true).open(log).unwrap();
+            file.write_all(lines).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let source = Source::Log {
+            path: log,
+            wait: &wait,
+        };
+        record_with(root, 1, 48887, Collector::MetalHud, source)
+    }
+
+    #[test]
+    fn a_metal_log_contributes_only_the_clients_lines_from_the_window() {
+        // The window opens inside the process ID or the values of batch 423 and closes in batch 603.
+        for cut in [34, 150] {
+            let tmp = prepare(Collector::MetalHud);
+            let root = tmp.path().join("input");
+            let visit = root.join("01-cinnabar-vista_12");
+            let log = tmp.path().join("game.log");
+            let straddling = batch(48887, 423, "15.01");
+            let (before, after) = straddling.split_at(cut);
+            fs::write(&log, batch(48887, 363, "15.02") + before).unwrap();
+            let (first, second) = (batch(48887, 483, "16.53"), batch(48887, 543, "16.70"));
+            let mut lines = after.as_bytes().to_vec();
+            lines.extend(first.as_bytes());
+            lines.extend(b"PRIVATE player joined\n\xff\xfe not UTF-8\n");
+            lines.extend(batch(148887, 9, "7.01").as_bytes());
+            lines.extend(batch(4888, 9, "7.02").as_bytes());
+            lines.extend(b"metal-HUD: 484,1,2,7.03,1 [48887:1]\n");
+            lines.extend(second.as_bytes());
+            lines.extend(&batch(48887, 603, "15.03").as_bytes()[..150]);
+            tail(&root, &log, &lines).unwrap();
+            assert_eq!(
+                fs::read_to_string(visit.join("metal.log")).unwrap(),
+                first + &second
+            );
+            let obs: Observation = read_json(&visit.join("observation.json")).unwrap();
+            assert!((20..10_000).contains(&obs.wall_ms.unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_metal_log_without_usable_client_lines_leaves_the_visit_free() {
+        let tmp = prepare(Collector::MetalHud);
+        let root = tmp.path().join("input");
+        let visit = root.join("01-cinnabar-vista_12");
+        let log = tmp.path().join("game.log");
+        let missing = tail_metal_log(&log, 48887, &|| {}, &mut vec![]).unwrap_err();
+        assert!(missing.to_string().contains("--metal-log"));
+        fs::write(&log, batch(48887, 423, "16.69")).unwrap();
+        let gap = batch(48887, 483, "16.53") + &batch(48887, 604, "16.66");
+        for lines in ["", &batch(7, 483, "16.53"), &gap] {
+            assert!(tail(&root, &log, lines.as_bytes()).is_err());
+            assert!(!visit.join("metal.log").exists());
+            assert_eq!(fs::read_dir(&visit).unwrap().count(), 1);
+        }
+        let truncate = || fs::write(&log, "").unwrap();
+        let error = tail_metal_log(&log, 48887, &truncate, &mut vec![]).unwrap_err();
+        assert!(error.to_string().contains("truncated"));
+    }
+
+    #[test]
+    fn a_metal_log_is_refused_for_other_collectors() {
+        let tmp = prepare(Collector::Presentmon);
+        let root = tmp.path().join("input");
+        let log = tmp.path().join("game.log");
+        let error = record(&root, 1, 42, Collector::Presentmon, Some(&log)).unwrap_err();
+        assert!(error.to_string().contains("metal_hud"));
     }
 
     #[test]
