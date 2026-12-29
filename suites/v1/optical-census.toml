@@ -1,0 +1,12 @@
+# Untimed, HUD hidden, static noon, no fog or weather. Coordinates relative to camera.
+pose = [0, 80, 0]
+pitch = 0
+yaw = 0
+# Project the poles at z=32 and recover vertical FOV from separation and viewport height.
+pole_offsets = [[0, -16, 32], [0, 16, 32]]
+checkerboard = "Native pixel alternation at center. Verify fixed internal resolution at both rail ends."
+tower_chunks = [8, 10, 12]
+tower_colors = ["red", "green", "blue"]
+actor_grid = [20, 10]
+actor_pattern = "Count distinct colored markers on 200 actors. Repeat the count from the opposite end."
+diagonal = "Compare a high-contrast one-block edge at 17 degrees against the single-sample reference."

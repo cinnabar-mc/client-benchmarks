@@ -1,0 +1,8 @@
+id = "dense_base"
+description = "Pan across the storage hall and farms."
+start = [724, 84, 0]
+end = [788, 84, 0]
+pitch = 25
+yaw = 0
+moving_anchor = false
+cold_start = false

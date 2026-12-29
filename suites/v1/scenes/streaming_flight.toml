@@ -1,0 +1,8 @@
+id = "streaming_flight"
+description = "Fly 960 blocks over uncached terrain. Move the player anchor with the rail."
+start = [1536, 115, 0]
+end = [1536, 115, 960]
+pitch = 20
+yaw = 0
+moving_anchor = true
+cold_start = false

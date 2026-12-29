@@ -1,0 +1,12 @@
+width = 2560
+height = 1440
+vertical_fov = 70
+render_scale_percent = 100
+granted_chunks = 12
+entity_cap = 200
+msaa_samples = 1
+vsync = false
+fps_cap = 0
+dynamic_resolution = false
+frame_generation = false
+shaders = false

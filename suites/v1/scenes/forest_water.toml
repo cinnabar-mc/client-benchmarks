@@ -1,0 +1,8 @@
+id = "forest_water"
+description = "Skim the canopy and cross the transparent lake."
+start = [256, 83, -48]
+end = [256, 76, 48]
+pitch = 12
+yaw = 0
+moving_anchor = false
+cold_start = false

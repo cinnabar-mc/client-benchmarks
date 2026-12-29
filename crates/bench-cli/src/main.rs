@@ -1,0 +1,195 @@
+mod adapters;
+mod bundle;
+mod capture;
+mod demo;
+mod report;
+
+use anyhow::{Context, Result};
+use bench_schema::*;
+use bundle::Bundle;
+use clap::{Parser, Subcommand};
+use std::{env, fs::File, io::Write, net::TcpStream, path::PathBuf, time::Duration};
+
+#[derive(Parser)]
+#[command(
+    name = "client-benchmarks",
+    version,
+    about = "Compare local Bedrock clients from external frame captures"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show the server pin, collector and local prerequisites.
+    Doctor {
+        /// Probe the local TCP listener. This does not verify the server build.
+        #[arg(long)]
+        probe: bool,
+    },
+    /// Print the visit order and optionally create a private recording directory.
+    Plan {
+        #[arg(long,default_value="cinnabar,perlin,retail",value_delimiter=',',value_parser=parse::<Client>)]
+        clients: Vec<Client>,
+        #[arg(long,value_delimiter=',',value_parser=parse::<Scene>)]
+        scenes: Vec<Scene>,
+        #[arg(long,default_value="competitive-1080p-v1",value_parser=parse::<Profile>)]
+        profile: Profile,
+        /// presentmon, mangohud or metal_hud. Defaults to this OS.
+        #[arg(long,value_parser=parse::<Collector>)]
+        collector: Option<Collector>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Import completed external captures from a plan directory.
+    Run {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Read Cinnabar performance.txt after capture and retain only allowed fields.
+        #[arg(long)]
+        diagnostics: bool,
+    },
+    /// Generate a deterministic, fictional Windows session.
+    Demo {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Recompute all metrics and decisions as JSON.
+    Reduce { bundle: PathBuf },
+    /// Preview metadata, visit outcomes and sanitized diagnostics.
+    Inspect { bundle: PathBuf },
+    /// Write a self-contained offline HTML report.
+    Report {
+        bundle: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+fn parse<T: serde::de::DeserializeOwned>(s: &str) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::String(s.into())).map_err(|e| e.to_string())
+}
+
+fn native() -> Result<Collector> {
+    match env::consts::OS {
+        "windows" => Ok(Collector::Presentmon),
+        "linux" => Ok(Collector::Mangohud),
+        "macos" => Ok(Collector::MetalHud),
+        _ => anyhow::bail!("choose a supported collector with --collector"),
+    }
+}
+
+fn doctor(probe: bool) -> Result<()> {
+    let c = native()?;
+    println!(
+        "{} · {} · {}\nUnastar {} · {} · {} · {}",
+        env::consts::OS,
+        env::consts::ARCH,
+        c.name(),
+        SUITE.bedrock_version,
+        SUITE.server_revision,
+        SUITE.transport,
+        SUITE.endpoint
+    );
+    let binary = match c {
+        Collector::Mangohud => "mangohud",
+        Collector::Presentmon => "PresentMon.exe",
+        Collector::MetalHud => "log",
+    };
+    let found = env::var_os("PATH")
+        .is_some_and(|paths| env::split_paths(&paths).any(|dir| dir.join(binary).is_file()));
+    println!(
+        "{binary} on PATH: {found}. Check shipping builds, frozen world, camera and optical targets manually."
+    );
+    if probe {
+        TcpStream::connect_timeout(&SUITE.endpoint.parse()?, Duration::from_secs(2))
+            .context("Unastar TCP listener unavailable")?;
+        println!("TCP listener reachable. Build and NetherNet handshake unverified.");
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Doctor { probe } => doctor(probe)?,
+        Command::Plan {
+            clients,
+            scenes,
+            profile,
+            collector,
+            out,
+        } => {
+            let collector = collector.map_or_else(native, Ok)?;
+            let scenes = if scenes.is_empty() {
+                SUITE.scenes.clone()
+            } else {
+                scenes
+            };
+            adapters::plan(
+                &Plan {
+                    suite: SUITE.clone(),
+                    profile,
+                    collector,
+                    clients,
+                    scenes,
+                },
+                out.as_deref(),
+            )?;
+        }
+        Command::Run {
+            input,
+            out,
+            diagnostics,
+        } => {
+            let b = adapters::import(&input, diagnostics)?;
+            let reduced = b.manifest.reduce().map_err(anyhow::Error::msg)?;
+            b.save(&out)?;
+            for v in reduced.visits {
+                println!("{} · {:?} {:?}", v.slot.id(), v.gate.outcome, v.gate.issues);
+            }
+            println!(
+                "{} paired comparisons · {} attachments · Custom",
+                reduced.pairs.len(),
+                b.diagnostics.len()
+            );
+        }
+        Command::Demo { out } => demo::build()?.save(&out)?,
+        Command::Inspect { bundle } => {
+            let b = Bundle::open(&bundle)?;
+            let r = b.manifest.reduce().map_err(anyhow::Error::msg)?;
+            let m = &b.manifest;
+            let mut view = serde_json::to_value(m)?;
+            for (visit, result) in view["visits"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(r.visits)
+            {
+                visit["frames"] =
+                    serde_json::json!({"count":result.metrics.map(|m|m.frames),"units":"ms"});
+                visit["gate"] = serde_json::to_value(result.gate)?;
+            }
+            view["diagnostics"] = serde_json::to_value(&b.diagnostics)?;
+            println!("{}", serde_json::to_string_pretty(&view)?);
+        }
+        Command::Reduce { bundle } => {
+            let b = Bundle::open(&bundle)?;
+            let r = b.manifest.reduce().map_err(anyhow::Error::msg)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"plan":b.manifest.plan,"hardware":b.manifest.hardware,"synthetic":b.manifest.synthetic,"provenance":b.manifest.provenance,"results":r})
+                )?
+            );
+        }
+        Command::Report { bundle, out } => {
+            let b = Bundle::open(&bundle)?;
+            let html = report::html(&b)?;
+            File::create_new(out)?.write_all(html.as_bytes())?;
+        }
+    }
+    Ok(())
+}

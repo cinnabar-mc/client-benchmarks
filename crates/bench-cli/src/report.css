@@ -1,0 +1,33 @@
+:root{color-scheme:light dark;--ink:var(--foreground,light-dark(#13272d,#eff5f6));--dim:var(--muted-foreground,light-dark(#536369,#a6b8bf));--line:var(--border,light-dark(#dae2e5,#324147));--green:var(--success,light-dark(#08624d,#72dab7))}
+*{box-sizing:border-box}
+body{color:var(--ink);font:15px/1.5 var(--font-sans,system-ui,sans-serif);font-variant-numeric:tabular-nums}
+main{max-width:1080px;margin:auto}
+header,.row{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}
+header{border-bottom:2px solid currentColor;padding:10px 0;font-size:17px}
+header span,code{font:13px var(--font-mono,ui-monospace,monospace);overflow-wrap:anywhere}
+h1{font-size:clamp(24px,4vw,36px);letter-spacing:-.04em;margin:18px 0 4px}
+h1 span,p,footer{color:var(--dim)}
+h2{font-size:22px;letter-spacing:-.03em;margin:30px 0 6px}
+h3{font-size:15px;margin:12px 0 6px}
+p{margin:4px 0 10px}
+.warning{font-weight:650;color:var(--warning,light-dark(#894205,#ffce8d));margin:14px 0}
+article,details{padding:14px 0;border-bottom:1px solid var(--line)}
+article .row b,summary{text-transform:capitalize}
+article strong{color:var(--green)}
+.series{display:grid;grid-template-columns:8em 1fr 3.5em;align-items:center;gap:10px;font-size:14px;margin-top:4px}
+.series b{text-align:right}
+.track,.track div{height:10px;border-radius:2px}
+.track{background:var(--line)}
+.Cinnabar{background:var(--chart-1,#cf684a)}
+.Perlin{background:var(--chart-2,#159981)}
+.Retail{background:var(--chart-3,#558bd4)}
+.scroll{overflow:auto}
+table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap;font-size:14px}
+td,th{padding:9px 12px 9px 0;border-bottom:1px solid var(--line)}
+th{font-size:12px;color:var(--dim)}
+.numeric :is(td,th):nth-child(n+3),td:last-child,th:last-child{text-align:right;padding-right:2px;padding-left:12px}
+summary{cursor:pointer;font-weight:650}
+summary:hover{color:var(--green)}
+details p,footer{margin:16px 0 8px;font-size:13px}
+footer{padding:16px 0}
+@media print{.scroll{overflow:visible}table{font-size:9px}article,tr{break-inside:avoid}}

@@ -1,0 +1,8 @@
+id = "cave_surface"
+description = "Climb from the lit cave into daylight."
+start = [512, 28, -32]
+end = [512, 80, 32]
+pitch = -12
+yaw = 0
+moving_anchor = false
+cold_start = false

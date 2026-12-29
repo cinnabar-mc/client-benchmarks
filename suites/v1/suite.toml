@@ -1,0 +1,10 @@
+version = 1
+edition = "bedrock"
+server = "unastar"
+bedrock_version = "1.26.70"
+server_revision = "5713269f69409b988ee4284addf908ae8dc11448"
+transport = "nethernet"
+endpoint = "127.0.0.1:19132"
+warmup_seconds = 30
+window_seconds = 60
+scenes = ["vista", "forest_water", "cave_surface", "dense_base", "block_entities", "crowd_200", "streaming_flight", "cold_join"]

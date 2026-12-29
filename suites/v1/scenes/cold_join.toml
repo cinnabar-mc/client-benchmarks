@@ -1,0 +1,8 @@
+id = "cold_join"
+description = "Start at connect after a client restart with empty session caches. Hold at spawn."
+start = [8, 73, 8]
+end = [8, 73, 8]
+pitch = 0
+yaw = 0
+moving_anchor = false
+cold_start = true
