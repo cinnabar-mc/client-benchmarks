@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata},
     io::{Read, Seek, SeekFrom, Write},
+    ops::Range,
     path::Path,
     process::Command,
     time::{Duration, Instant},
@@ -312,6 +313,29 @@ fn same_file(_: &Metadata, _: &Metadata) -> bool {
     true
 }
 
+/// Append the log's bytes from the end of `seen` up to `end`, and nothing written after `end`.
+fn read_log_to(log: &mut File, seen: &mut Vec<u8>, end: u64) -> Result<()> {
+    let start = seen.len() as u64;
+    let added = end.checked_sub(start);
+    log.seek(SeekFrom::Start(start))?;
+    let read = log.take(added.unwrap_or(0)).read_to_end(seen)?;
+    ensure!(
+        added == Some(read as u64),
+        "--metal-log was truncated during capture"
+    );
+    Ok(())
+}
+
+/// Read part of the log again and compare it with what was read before.
+fn log_still_has(log: &mut File, seen: &[u8], part: Range<usize>) -> Result<bool> {
+    let mut buffer = [0; 1 << 16];
+    log.seek(SeekFrom::Start(part.start as u64))?;
+    Ok(seen[part].chunks(buffer.len()).all(|expected| {
+        let now = &mut buffer[..expected.len()];
+        log.read_exact(now).is_ok() && now == expected
+    }))
+}
+
 /// Follow the client's redirected output for one window and copy its complete HUD lines.
 /// `tick` gets the elapsed time, waits until the next read and returns false once the window ends.
 /// Return the length of the window.
@@ -321,41 +345,43 @@ fn tail_metal_log(
     tick: &mut dyn FnMut(Duration) -> bool,
     out: &mut impl Write,
 ) -> Result<Duration> {
-    const ANCHOR: usize = 64;
+    const GLANCE: usize = 64;
     let mut log = File::open(path).context("could not open --metal-log")?;
     let opened_file = log.metadata()?;
-    let mut offset = opened_file.len();
-    // Remember the bytes right before the read position. A shorter file cannot return them, and a
-    // file that was truncated and grew back between two reads returns different ones.
-    let mut anchor = vec![0; ANCHOR.min(usize::try_from(offset)?)];
-    log.seek(SeekFrom::Start(offset - anchor.len() as u64))?;
-    log.read_exact(&mut anchor)?;
+    // Keep every byte read, including those from before the window, to compare them at the end.
+    let mut seen = vec![];
+    log.read_to_end(&mut seen)?;
     // A line already in progress belongs to the time before the window.
-    let mut skip_line = anchor.last().is_some_and(|&byte| byte != b'\n');
-    let mut unread = vec![];
+    let mut skip_line = seen.last().is_some_and(|&byte| byte != b'\n');
+    let mut next_line = seen.len();
     let (mut kept, mut others) = (0, 0);
     let opened = Instant::now();
     loop {
         let more = tick(opened.elapsed());
+        // Fix the end before reading, because the client keeps writing.
+        let end = log.metadata()?.len();
         let window = opened.elapsed();
-        log.seek(SeekFrom::Start(offset))?;
-        let added = log.read_to_end(&mut unread)?;
-        // Check after reading, so that a change during the read cannot go unnoticed.
-        let mut before = vec![0; anchor.len()];
-        log.seek(SeekFrom::Start(offset - anchor.len() as u64))?;
+        let before = seen.len();
+        read_log_to(&mut log, &mut seen, end)?;
+        // Check after reading, so that a change during the read cannot go unnoticed. A glance at
+        // both ends stops most bad captures early. Only the full comparison accepts one.
+        let unchanged = if more {
+            log_still_has(&mut log, &seen, 0..before.min(GLANCE))?
+                && log_still_has(&mut log, &seen, before.saturating_sub(GLANCE)..before)?
+        } else {
+            log_still_has(&mut log, &seen, 0..seen.len())?
+        };
         ensure!(
-            log.read_exact(&mut before).is_ok() && before == anchor,
-            "--metal-log was truncated during capture"
+            unchanged,
+            "--metal-log was truncated or rewritten during capture"
         );
         ensure!(
             fs::metadata(path).is_ok_and(|now| same_file(&now, &opened_file)),
             "--metal-log was replaced during capture"
         );
-        offset += added as u64;
-        anchor.extend_from_slice(&unread[unread.len() - added..]);
-        anchor.drain(..anchor.len().saturating_sub(ANCHOR));
 
         // Leave out an unterminated last line, which is still being written.
+        let unread = &seen[next_line..];
         let complete = unread
             .iter()
             .rposition(|&b| b == b'\n')
@@ -374,7 +400,7 @@ fn tail_metal_log(
                 }
             }
         }
-        unread.drain(..complete);
+        next_line += complete;
         if !more {
             ensure!(
                 kept > 0,
@@ -722,6 +748,59 @@ mod tests {
             assert!(error.to_string().contains("truncated"), "case {i}: {error}");
             assert!(!root.join("01-cinnabar-vista_12/metal.log").exists());
         }
+    }
+
+    #[test]
+    fn a_metal_log_rewritten_with_the_same_ending_fails() {
+        let tmp = prepare(Collector::MetalHud);
+        let root = tmp.path().join("input");
+        let log = tmp.path().join("game.log");
+        // Same length and same interval pairs, but another time, frame index and memory use.
+        let old = batch(48887, 423, "16.53");
+        let new = batch(48887, 999, "16.53")
+            .replace("10:12:07.188", "10:12:09.205")
+            .replace("461.62,1425.11", "453.53,1334.45");
+        assert_eq!(old.len(), new.len());
+        assert_eq!(old[old.len() - 64..], new[new.len() - 64..]);
+        assert_ne!(old, new);
+        let next = batch(48887, 483, "16.53");
+        let last = batch(48887, 543, "16.53");
+        // With a banner, the first and last 64 bytes both survive the rewrite.
+        for banner in ["", &format!("{}\n", "=".repeat(80))] {
+            let write_old = || append(&log, &old);
+            let rewrite = || fs::write(&log, format!("{banner}{new}{next}")).unwrap();
+            let finish = || append(&log, &last);
+            let before_window: [&dyn Fn(); 2] = [&rewrite, &finish];
+            let inside_window: [&dyn Fn(); 3] = [&write_old, &rewrite, &finish];
+            for (start, steps) in [
+                (format!("{banner}{old}"), &before_window[..]),
+                (banner.to_owned(), &inside_window[..]),
+            ] {
+                fs::write(&log, start).unwrap();
+                let error = record_steps(&root, &log, steps).unwrap_err();
+                assert!(error.to_string().contains("rewritten"), "{error}");
+                assert!(!root.join("01-cinnabar-vista_12/metal.log").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn output_after_the_window_ends_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("game.log");
+        let inside = batch(48887, 423, "16.69");
+        fs::write(&path, &inside).unwrap();
+        let mut log = File::open(&path).unwrap();
+        let mut seen = inside.as_bytes()[..20].to_vec();
+        let end = log.metadata().unwrap().len();
+        append(&path, batch(48887, 483, "16.53"));
+        read_log_to(&mut log, &mut seen, end).unwrap();
+        assert_eq!(String::from_utf8(seen.clone()).unwrap(), inside);
+        // The later output does not count as a change either.
+        assert!(log_still_has(&mut log, &seen, 0..seen.len()).unwrap());
+        // A file that is shorter than expected fails, before or after its length is taken.
+        assert!(read_log_to(&mut log, &mut seen.clone(), end - 1).is_err());
+        assert!(read_log_to(&mut log, &mut seen, end * 3).is_err());
     }
 
     #[test]

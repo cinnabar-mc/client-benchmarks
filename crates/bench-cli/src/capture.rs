@@ -176,54 +176,63 @@ fn metal_origin(prefix: &str) -> (&str, &str) {
     (origin, prefix[origin.len()..].trim_start())
 }
 
+fn all_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Read the process ID from an origin that ends in `process[pid:thread]`.
+fn metal_pid(origin: &str) -> Option<u32> {
+    let (process, ids) = origin.strip_suffix(']')?.rsplit_once('[')?;
+    let (pid, thread) = ids.split_once(':')?;
+    let named = process.ends_with(|c: char| !c.is_whitespace());
+    let hex = !thread.is_empty() && thread.bytes().all(|b| b.is_ascii_hexdigit());
+    (named && hex && all_digits(pid)).then(|| pid.parse().ok())?
+}
+
 /// Read the owner of a HUD line from the `process[pid:thread]` right before the marker, as NSLog and
 /// `log stream` write it. The outer `None` means the line has no HUD data.
 pub fn metal_line_pid(line: &str) -> Option<Option<u32>> {
     let (prefix, _) = line.split_once(METAL_MARKER)?;
-    let owner = || {
-        let (process, ids) = metal_origin(prefix).0.strip_suffix(']')?.rsplit_once('[')?;
-        let (pid, thread) = ids.split_once(':')?;
-        let named = process.ends_with(|c: char| !c.is_whitespace());
-        let decimal = pid.bytes().all(|b| b.is_ascii_digit());
-        let hex = !thread.is_empty() && thread.bytes().all(|b| b.is_ascii_hexdigit());
-        (named && decimal && hex).then(|| pid.parse().ok())?
-    };
-    Some(owner())
+    Some(metal_pid(metal_origin(prefix).0))
 }
 
-/// Read a `date hh:mm:ss.mmm rest` prefix as the date, milliseconds into the day and the rest.
-fn metal_timestamp(origin: &str) -> Option<(&str, u32, &str)> {
-    let (date, rest) = origin.split_once(' ')?;
-    let (time, rest) = rest.split_once(' ')?;
-    let (clock, millis) = time.split_once('.')?;
-    let seconds = clock.split(':').try_fold(0u32, |total, part| {
-        total.checked_mul(60)?.checked_add(part.parse().ok()?)
-    })?;
-    let time = seconds
-        .checked_mul(1000)?
-        .checked_add(millis.parse().ok()?)?;
-    Some((date, time, rest))
+/// Read `hh:mm:ss.fraction` with one to nine fraction digits as nanoseconds into the day.
+fn metal_time(time: &str) -> Option<u64> {
+    let (clock, fraction) = time.split_once('.')?;
+    let mut parts = clock.split(':');
+    let mut seconds = 0;
+    for limit in [24, 60, 60] {
+        let part = parts.next().filter(|s| s.len() == 2 && all_digits(s))?;
+        let value = part.parse::<u64>().ok().filter(|&v| v < limit)?;
+        seconds = seconds * 60 + value;
+    }
+    if parts.next().is_some() || !all_digits(fraction) || fraction.len() > 9 {
+        return None;
+    }
+    let nanos = format!("{fraction:0<9}").parse::<u64>().ok()?;
+    Some(seconds * 1_000_000_000 + nanos)
 }
 
 /// macOS 27 `log stream` writes each batch twice in a row, once per label. Match only that pair.
 fn is_metal_pair(first: &str, second: &str) -> bool {
+    // Split into the time, the label and everything that both lines share.
     let split = |line| {
         let (prefix, values) = str::split_once(line, METAL_MARKER)?;
         let (origin, label) = metal_origin(prefix);
-        Some((metal_timestamp(origin)?, label, values.trim()))
+        metal_pid(origin)?;
+        let (date, rest) = origin.split_once(' ')?;
+        let (time, process) = rest.split_once(' ')?;
+        Some((metal_time(time)?, label, (date, process, values.trim())))
     };
-    let (Some((a, a_label, a_values)), Some((b, b_label, b_values))) =
-        (split(first), split(second))
-    else {
+    let (Some(first), Some(second)) = (split(first), split(second)) else {
         return false;
     };
-    let labels = [a_label, b_label];
+    let labels = [first.1, second.1];
     labels.contains(&METAL_LIBRARY)
         && labels.contains(&METAL_SUBSYSTEM)
-        && a_values == b_values
-        && (a.0, a.2) == (b.0, b.2)
+        && first.2 == second.2
         // The two entries can fall on either side of a millisecond.
-        && a.1.abs_diff(b.1) <= 1
+        && first.0.abs_diff(second.0) <= 1_000_000
 }
 
 /// Apple emits one line per batch with a frame index, two memory values, then interval/GPU pairs.
@@ -509,6 +518,66 @@ Timestamp               Ty Process[PID:TID]
         // Different batches are never a pair, whatever their labels.
         let next = line("10:12:07.188", subsystem, 543);
         assert_eq!(metal(&(a + &next)).unwrap().len(), 120);
+    }
+    #[test]
+    fn metal_pairs_need_a_process_origin() {
+        let pair = |origin: &str| {
+            let values = format!("metal-HUD: 483,1,2{}\n", ",16.53,16.60".repeat(60));
+            format!(
+                "{origin}(libMTLHud.dylib) {values}{origin}[com.apple.metal.hud:Logging] {values}"
+            )
+        };
+        let time = "2026-12-29 10:12:07.188";
+        assert!(metal(&pair(&format!("{time} Df cinnabar[48887:2a6fe20] "))).is_ok());
+        for origin in [
+            "",
+            "2026-12-29 10:12:07.188 ",
+            "2026-12-29 10:12:07.188 Df ",
+            "2026-12-29 10:12:07.188 Df cinnabar ",
+            "2026-12-29 10:12:07.188 Df cinnabar[48887] ",
+            "2026-12-29 10:12:07.188 Df [48887:2a6fe20] ",
+            "2026-12-29 10:12:07.188 Df cinnabar[48887:2a6fe20] said ",
+            "cinnabar[48887:2a6fe20] ",
+        ] {
+            assert!(metal(&pair(origin)).is_err(), "{origin}");
+        }
+    }
+    #[test]
+    fn metal_pairs_compare_fractional_seconds_exactly() {
+        let pair = |a: &str, b: &str| {
+            let line = |time: &str, label: &str| {
+                hud(483, 60, "16.53,16.60")
+                    .replace("10:12:06.188", time)
+                    .replace("] metal", &format!("] {label} metal"))
+            };
+            metal(&(line(a, METAL_LIBRARY) + &line(b, METAL_SUBSYSTEM)))
+        };
+        for (a, b) in [
+            ("00:00:01.001000", "00:00:02.000000"),
+            ("00:00:01.001000", "00:00:01.999000"),
+            ("00:00:01.001000", "00:00:01.002001"),
+            ("00:00:01.5", "00:00:01.005"),
+            // Not a time in the format that macOS writes.
+            ("00:00:01.0000000000", "00:00:01.0000000000"),
+            ("00:00:01.", "00:00:01."),
+            ("00:00:01.+18", "00:00:01.+18"),
+            ("00:00:01", "00:00:01"),
+            ("00:00:60.188", "00:00:60.188"),
+            ("24:00:00.188", "24:00:00.188"),
+            ("0:00:01.188", "0:00:01.188"),
+            ("00:01.188", "00:01.188"),
+            ("00:00:00:01.188", "00:00:00:01.188"),
+        ] {
+            assert!(pair(a, b).is_err(), "{a} {b}");
+        }
+        for (a, b) in [
+            ("00:00:01.001000", "00:00:01.001999"),
+            ("00:00:01.001", "00:00:01.002000"),
+            ("00:00:01.5", "00:00:01.500000001"),
+            ("00:00:01.999999999", "00:00:02.000000000"),
+        ] {
+            assert_eq!(pair(a, b).unwrap().len(), 60, "{a} {b}");
+        }
     }
     #[test]
     fn metal_rejects_empty_payloads_anywhere() {
