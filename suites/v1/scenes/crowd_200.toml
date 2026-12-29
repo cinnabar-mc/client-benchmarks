@@ -1,8 +1,0 @@
-id = "crowd_200"
-description = "Hold on a ten by twenty grid of 200 animated actors."
-start = [1280, 79, -36]
-end = [1280, 79, -36]
-pitch = 15
-yaw = 0
-moving_anchor = false
-cold_start = false

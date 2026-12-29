@@ -73,6 +73,21 @@ pub fn plan(plan: &Plan, out: Option<&Path>) -> Result<()> {
     if let Some(dir) = out {
         fs::create_dir(dir).context("choose a fresh input directory under an existing parent")?;
         write_json(&dir.join("plan.json"), plan)?;
+        let max_rd = plan
+            .scenes
+            .iter()
+            .map(|scene| scene.rail().render_distance)
+            .max()
+            .context("no scenes")?;
+        let server = dir.join("server");
+        fs::create_dir(&server)?;
+        fs::write(
+            server.join("unastar.toml"),
+            format!(
+                "[server]\ntransport = \"{}\"\nbind_address = \"{}\"\nmax_chunk_radius = {max_rd}\nlan_visibility = false\n",
+                SUITE.transport, SUITE.endpoint
+            ),
+        )?;
         let hardware = HardwareProfile {
             os: plan.collector.platform(),
             cpu: Cpu::Other,
@@ -81,7 +96,12 @@ pub fn plan(plan: &Plan, out: Option<&Path>) -> Result<()> {
             refresh_hz: 0,
         };
         write_json(&dir.join("hardware.json"), &hardware)?;
-        write_json(&dir.join("target.json"), &plan.profile.settings())?;
+        for &scene in &plan.scenes {
+            write_json(
+                &dir.join(format!("target-{}.json", scene.name())),
+                &plan.profile.settings(scene),
+            )?;
+        }
         fs::write(
             dir.join("optical-census.toml"),
             include_str!("../../../suites/v1/optical-census.toml"),
@@ -95,10 +115,6 @@ pub fn plan(plan: &Plan, out: Option<&Path>) -> Result<()> {
         SUITE.transport,
         plan.collector.name()
     );
-    println!(
-        "Target settings\n{}",
-        serde_json::to_string_pretty(&plan.profile.settings())?
-    );
     for &client in &plan.clients {
         let a = adapter(client);
         ensure!(a.edition() == SUITE.edition, "different edition");
@@ -106,14 +122,35 @@ pub fn plan(plan: &Plan, out: Option<&Path>) -> Result<()> {
     }
     let mut last = None;
     for slot in slots {
-        if last != Some(slot.scene) {
+        if last != Some((slot.scene, slot.speed_bps)) {
             let rail = slot.scene.rail();
             println!("\n{} · {}", slot.scene.name(), rail.description);
-            if rail.cold_start {
+            println!(
+                "Track {:?} · RD {} · {} actors · {} name tags · {} items · {} particles",
+                rail.track,
+                rail.render_distance,
+                rail.actors,
+                rail.nametags,
+                rail.items,
+                rail.particles
+            );
+            println!(
+                "Target settings {}",
+                serde_json::to_string(&plan.profile.settings(slot.scene))?
+            );
+            if rail.join {
                 println!("Record from connect, measure join_ms separately.");
             } else {
                 let [x, y, z] = rail.start;
-                let [ex, ey, ez] = rail.end;
+                let [ex, ey, mut ez] = rail.end;
+                if let Some(speed) = slot.speed_bps {
+                    ez += i32::from(speed) * i32::from(SUITE.window_seconds);
+                    let demand = demanded_columns_per_sec(rail.render_distance, speed);
+                    println!(
+                        "{speed} blocks/s · {demand} columns/s · prequalify at {} columns/s",
+                        2. * demand
+                    );
+                }
                 println!(
                     "Start pose · /camera @s set minecraft:free pos {x} {y} {z} rot {} {}",
                     rail.pitch, rail.yaw
@@ -122,17 +159,17 @@ pub fn plan(plan: &Plan, out: Option<&Path>) -> Result<()> {
                     "Warm up {} s. Start capture and rail together.",
                     SUITE.warmup_seconds
                 );
-                if rail.end != rail.start {
+                if [ex, ey, ez] != rail.start {
                     println!(
                         "Rail · /camera @s set minecraft:free ease {} linear pos {ex} {ey} {ez} rot {} {}",
                         SUITE.window_seconds, rail.pitch, rail.yaw
                     );
                 }
-                if rail.moving_anchor {
+                if rail.flight {
                     println!("Move the player anchor along the rail.");
                 }
             }
-            last = Some(slot.scene);
+            last = Some((slot.scene, slot.speed_bps));
         }
         println!(
             "  {}/{} · {} s",
@@ -202,4 +239,79 @@ pub fn import(root: &Path, attach: bool) -> Result<Bundle> {
         },
         diagnostics,
     })
+}
+
+/// Time the external tool independently. Leave the collector's raw output in the private input tree.
+pub fn record(root: &Path, visit: u16, pid: u32, host: Collector) -> Result<()> {
+    use std::{process::Command, time::Instant};
+    let plan: Plan = read_json(&root.join("plan.json"))?;
+    ensure!(
+        plan.collector == host,
+        "capture must run on the planned collector's OS"
+    );
+    ensure!(pid > 0, "choose the client process ID");
+    let slot = plan
+        .schedule()
+        .map_err(anyhow::Error::msg)?
+        .into_iter()
+        .find(|s| s.number == visit)
+        .context("unknown visit number")?;
+    let dir = root.join(slot.id());
+    let output = dir.join(capture_file(host));
+    let observations = dir.join("observation.json");
+    let mut obs: Observation = read_json(&observations)?;
+    ensure!(!output.try_exists()?, "visit already has a capture");
+    let pid = pid.to_string();
+    let seconds = SUITE.window_seconds.to_string();
+    let mut command = match host {
+        Collector::Presentmon => {
+            let mut cmd = Command::new("PresentMon.exe");
+            cmd.args([
+                "--v1_metrics",
+                "--process_id",
+                &pid,
+                "--timed",
+                &seconds,
+                "--terminate_after_timed",
+                "--output_file",
+            ])
+            .arg(&output);
+            cmd
+        }
+        Collector::MetalHud => {
+            let mut cmd = Command::new("/usr/bin/log");
+            cmd.args([
+                "stream",
+                "--style",
+                "compact",
+                "--level",
+                "info",
+                "--process",
+                &pid,
+                "--timeout",
+                &seconds,
+                "--predicate",
+                r#"eventMessage CONTAINS "metal-HUD:""#,
+            ])
+            .stdout(File::create_new(&output)?);
+            cmd
+        }
+        Collector::Mangohud => anyhow::bail!(
+            "enable MangoHud at launch with log_interval=0 and import mangohud.csv using run"
+        ),
+    };
+    println!("{} · {} s · {}", slot.id(), seconds, host.name());
+    let start = Instant::now();
+    let status = command
+        .status()
+        .context("external collector could not start")?;
+    let wall = u32::try_from(start.elapsed().as_millis())?;
+    ensure!(
+        status.success() && output.metadata()?.len() > 0,
+        "collector failed or returned no data"
+    );
+    obs.wall_ms = Some(wall);
+    fs::write(observations, serde_json::to_vec_pretty(&obs)?)?;
+    println!("Recorded {wall} ms. Check the observation and copy any Cinnabar report now.");
+    Ok(())
 }

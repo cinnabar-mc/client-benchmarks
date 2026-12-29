@@ -4,5 +4,5 @@ start = [724, 84, 0]
 end = [788, 84, 0]
 pitch = 25
 yaw = 0
-moving_anchor = false
-cold_start = false
+render_distance = 12
+track = "full_detail"

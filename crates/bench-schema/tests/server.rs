@@ -1,0 +1,89 @@
+use bench_schema::*;
+
+fn result(case: ServerCase) -> ServerBenchmarkResult {
+    ServerBenchmarkResult {
+        case,
+        seed: SERVER_SUITE.seed,
+        wall_ms: 2_000,
+        cpu_ms: 8_000,
+        peak_rss_bytes: 123456789,
+        chunks: None,
+        pipeline: Pipeline {
+            lighting: true,
+            saved_to_tmpfs: false,
+            entity_spawning: true,
+        },
+        parity: None,
+        players: None,
+        mobs: None,
+        worst_tick_ms: Some(81),
+        tnt: None,
+    }
+}
+
+#[test]
+fn generation_matches_square_workloads_and_distinguishes_cpu_from_wall_time() {
+    assert_eq!(SERVER_SUITE.seed, 8500081009970950196);
+    for (case, n) in [
+        (ServerCase::Gen101, 10201),
+        (ServerCase::Gen301, 90601),
+        (ServerCase::GenBds, 10201),
+    ] {
+        let mut sample = result(case);
+        sample.chunks = Some(n);
+        sample.parity = Some(ParityDigest {
+            chunks: 7500,
+            exact_matches: 7425,
+        });
+        let rates = sample.reduce().unwrap();
+        assert_eq!(rates.chunks_per_s, Some(f64::from(n) / 2.));
+        assert_eq!(rates.chunks_per_cpu_s, Some(f64::from(n) / 8.));
+        assert_eq!(rates.exact_match_pct, Some(99.));
+        sample.parity.as_mut().unwrap().chunks = 7499;
+        assert!(sample.reduce().is_err());
+        sample.parity.as_mut().unwrap().chunks = 7500;
+        sample.parity.as_mut().unwrap().exact_matches = 7501;
+        assert!(sample.reduce().is_err());
+        sample.parity.as_mut().unwrap().exact_matches = 7500;
+        sample.chunks = Some(42);
+        assert!(sample.reduce().is_err());
+    }
+}
+#[test]
+fn server_workloads_require_matching_parameters() {
+    use ServerCase::*;
+    assert_eq!(SERVER_SUITE.cases.len(), 8);
+    let mut spread = result(Spread100);
+    spread.players = Some(100);
+    assert!(spread.reduce().is_ok());
+    spread.players = Some(99);
+    assert!(spread.reduce().is_err());
+    for n in [500, 1000, 2000, 1001] {
+        let mut sample = result(Mobs);
+        sample.mobs = Some(n);
+        assert_eq!(sample.reduce().is_ok(), n != 1001);
+    }
+    for case in [StreamStored, StreamFresh] {
+        let mut sample = result(case);
+        sample.chunks = Some(128);
+        assert_eq!(sample.reduce().unwrap().chunks_per_s, Some(64.));
+        sample.seed += 1;
+        assert!(sample.reduce().is_err());
+    }
+}
+#[test]
+fn tnt_requires_the_entire_cube_and_clear_time() {
+    let mut sample = result(ServerCase::Tnt10164);
+    sample.tnt = Some(TntResult {
+        dimensions: [22, 21, 22],
+        blocks_destroyed: 52171,
+        leftover_tnt: 0,
+        total_clear_ms: 1845,
+    });
+    assert!(sample.reduce().is_ok());
+    sample.tnt.as_mut().unwrap().leftover_tnt = 10165;
+    assert!(sample.reduce().is_err());
+    sample.tnt.as_mut().unwrap().leftover_tnt = 1;
+    sample.worst_tick_ms = None;
+    assert!(sample.reduce().is_err());
+}

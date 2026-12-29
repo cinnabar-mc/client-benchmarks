@@ -1,8 +1,9 @@
 id = "cold_join"
-description = "Start at connect after a client restart with empty session caches. Hold at spawn."
+render_distance = 12
+track = "full_detail"
+description = "Restart with empty session caches. Start timing at connect, hold at spawn."
 start = [8, 73, 8]
 end = [8, 73, 8]
 pitch = 0
 yaw = 0
-moving_anchor = false
-cold_start = true
+join = true

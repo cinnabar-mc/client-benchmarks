@@ -1,0 +1,8 @@
+id = "light_redstone"
+render_distance = 12
+track = "full_detail"
+description = "Switch a 16 by 16 bank of 256 redstone lamps at 5 Hz."
+start = [2560, 74, -32]
+end = [2560, 74, -32]
+pitch = 12
+yaw = 0

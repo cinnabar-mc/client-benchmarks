@@ -1,0 +1,9 @@
+id = "particles_8000"
+render_distance = 12
+track = "full_detail"
+description = "Hold the specified particle population in the frustum at each census tick."
+start = [2048, 74, -32]
+end = [2048, 74, -32]
+pitch = 12
+yaw = 0
+particles = 8000

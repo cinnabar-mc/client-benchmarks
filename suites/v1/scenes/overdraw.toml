@@ -1,0 +1,8 @@
+id = "overdraw"
+render_distance = 12
+track = "full_detail"
+description = "Look through 16 separate stained-glass layers, water and leaves."
+start = [2816, 74, -32]
+end = [2816, 74, -32]
+pitch = 12
+yaw = 0

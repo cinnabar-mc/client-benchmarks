@@ -1,13 +1,18 @@
 //! Offline data contract shared by the collector and verifier.
 mod diagnostics;
+mod flight;
+mod server;
 mod stats;
 mod verify;
 
 pub use diagnostics::*;
-use serde::{Deserialize, Serialize};
+pub use flight::*;
+pub use server::*;
 pub use stats::*;
-use std::sync::LazyLock;
 pub use verify::*;
+
+use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 pub type Validation<T> = Result<T, &'static str>;
 
@@ -123,12 +128,19 @@ pub enum Profile {
 }
 
 impl Profile {
-    pub fn settings(self) -> DeclaredSettings {
+    pub fn settings(self, scene: Scene) -> DeclaredSettings {
         let source = match self {
             Self::Competitive1080 => include_str!("../../../profiles/competitive-1080p-v1.toml"),
             Self::Competitive1440 => include_str!("../../../profiles/competitive-1440p-v1.toml"),
         };
-        toml::from_str(source).expect("bundled profile")
+        let rail = scene.rail();
+        let mut settings: DeclaredSettings = toml::from_str(&format!(
+            "{source}\ngranted_chunks = {}",
+            rail.render_distance
+        ))
+        .expect("bundled profile");
+        settings.entity_cap = settings.entity_cap.max(rail.actors).max(rail.items);
+        settings
     }
 }
 
@@ -147,6 +159,8 @@ pub struct DeclaredSettings {
     pub dynamic_resolution: bool,
     pub frame_generation: bool,
     pub shaders: bool,
+    pub far_terrain: bool,
+    pub streaming_memory_guard: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,21 +170,60 @@ pub struct OpticalCensusReport {
     pub render_scale_percent: u16,
     pub visible_actors: u16,
     pub msaa_samples: u8,
-    pub towers_visible: [bool; 3],
+    pub visible_nametags: u16,
+    pub visible_items: u16,
+    pub visible_particles: u16,
+    pub distance_probes: [bool; 4],
+    pub detail_probes: [bool; 4],
+    pub image_diff_bp: Option<u16>,
+}
+
+macro_rules! scenes {
+    ($($variant:ident => $id:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum Scene { $(#[serde(rename=$id)] $variant),+ }
+        impl Scene {
+            pub const ALL:&[Self]=&[$(Self::$variant),+];
+            pub fn name(self) -> &'static str {match self {$(Self::$variant=>$id),+}}
+            pub fn rail(self) -> &'static Rail {
+                match self {$(Self::$variant=>{
+                    static SPEC:LazyLock<Rail>=LazyLock::new(||toml::from_str(include_str!(concat!("../../../suites/v1/scenes/",$id,".toml"))).expect("bundled scene"));
+                    &SPEC
+                }),+}
+            }
+        }
+    }
+}
+scenes! {
+    Vista12 => "vista_12",
+    Vista32 => "vista_32",
+    Vista96Full => "vista_96_full",
+    Vista96Lod => "vista_96_lod",
+    Fly32 => "fly_32",
+    Fly64 => "fly_64",
+    Fly96 => "fly_96",
+    Mobs500 => "mobs_500",
+    Armor200 => "armor_200",
+    Items1024 => "items_1024",
+    Particles4000 => "particles_4000",
+    Particles8000 => "particles_8000",
+    Tnt1024 => "tnt_1024",
+    LightRedstone => "light_redstone",
+    Overdraw => "overdraw",
+    HudUi => "hud_ui",
+    ColdJoin => "cold_join",
+    WarmJoin => "warm_join",
+    BlockEntities => "block_entities",
+    CaveSurface => "cave_surface",
+    ForestWater => "forest_water",
+    DenseBase => "dense_base",
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Scene {
-    Vista,
-    ForestWater,
-    CaveSurface,
-    DenseBase,
-    BlockEntities,
-    #[serde(rename = "crowd_200")]
-    Crowd200,
-    StreamingFlight,
-    ColdJoin,
+pub enum Track {
+    FullDetail,
+    Lod,
 }
 
 #[derive(Debug, Deserialize)]
@@ -182,34 +235,20 @@ pub struct Rail {
     pub end: [i32; 3],
     pub pitch: i16,
     pub yaw: i16,
-    pub moving_anchor: bool,
-    pub cold_start: bool,
-}
-
-impl Scene {
-    pub fn rail(self) -> Rail {
-        macro_rules! spec {
-            ($id:literal) => {
-                include_str!(concat!("../../../suites/v1/scenes/", $id, ".toml"))
-            };
-        }
-        let src = match self {
-            Self::Vista => spec!("vista"),
-            Self::ForestWater => spec!("forest_water"),
-            Self::CaveSurface => spec!("cave_surface"),
-            Self::DenseBase => spec!("dense_base"),
-            Self::BlockEntities => spec!("block_entities"),
-            Self::Crowd200 => spec!("crowd_200"),
-            Self::StreamingFlight => spec!("streaming_flight"),
-            Self::ColdJoin => spec!("cold_join"),
-        };
-        let rail: Rail = toml::from_str(src).expect("bundled rail");
-        assert_eq!(rail.id, self);
-        rail
-    }
-    pub fn name(self) -> String {
-        serde_json::to_value(self).unwrap().as_str().unwrap().into()
-    }
+    pub render_distance: u16,
+    pub track: Track,
+    #[serde(default)]
+    pub flight: bool,
+    #[serde(default)]
+    pub join: bool,
+    #[serde(default)]
+    pub actors: u16,
+    #[serde(default)]
+    pub nametags: u16,
+    #[serde(default)]
+    pub items: u16,
+    #[serde(default)]
+    pub particles: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +263,8 @@ pub struct Suite {
     pub endpoint: String,
     pub warmup_seconds: u16,
     pub window_seconds: u16,
+    pub flight_speeds: [u16; 4],
+    pub detail_chunks: [u16; 4],
     pub scenes: Vec<Scene>,
 }
 pub static SUITE: LazyLock<Suite> = LazyLock::new(|| {
@@ -244,6 +285,7 @@ pub struct Plan {
 #[serde(deny_unknown_fields)]
 pub struct Slot {
     pub number: u16,
+    pub speed_bps: Option<u16>,
     pub client: Client,
     pub scene: Scene,
 }
@@ -251,10 +293,11 @@ pub struct Slot {
 impl Slot {
     pub fn id(self) -> String {
         format!(
-            "{:02}-{}-{}",
+            "{:02}-{}-{}{}",
             self.number,
             serde_json::to_value(self.client).unwrap().as_str().unwrap(),
-            self.scene.name()
+            self.scene.name(),
+            self.speed_bps.map_or(String::new(), |s| format!("-{s}bps"))
         )
     }
 }
@@ -289,12 +332,20 @@ impl Plan {
         }
         let mut slots = vec![];
         for &scene in &self.scenes {
-            for &index in order {
-                slots.push(Slot {
-                    number: slots.len() as u16 + 1,
-                    client: self.clients[index],
-                    scene,
-                });
+            let speeds = if scene.rail().flight {
+                &self.suite.flight_speeds[..]
+            } else {
+                &[0][..]
+            };
+            for &speed in speeds {
+                for &index in order {
+                    slots.push(Slot {
+                        number: slots.len() as u16 + 1,
+                        client: self.clients[index],
+                        speed_bps: (speed > 0).then_some(speed),
+                        scene,
+                    });
+                }
             }
         }
         Ok(slots)
@@ -324,6 +375,9 @@ pub struct Observation {
     pub settings: Option<DeclaredSettings>,
     pub census: Option<OpticalCensusReport>,
     pub join_ms: Option<u32>,
+    pub flight: Option<FlightObservation>,
+    pub generated_frames: Option<u32>,
+    pub unfocused_frames: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

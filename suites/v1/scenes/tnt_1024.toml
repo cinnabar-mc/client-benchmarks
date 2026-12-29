@@ -1,0 +1,9 @@
+id = "tnt_1024"
+render_distance = 12
+track = "full_detail"
+description = "Fuse a 16 by 8 by 8 TNT array within 48 blocks. Restore the snapshot before each visit."
+start = [2304, 74, -32]
+end = [2304, 74, -32]
+pitch = 12
+yaw = 0
+actors = 1024

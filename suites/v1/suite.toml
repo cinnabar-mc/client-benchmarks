@@ -7,4 +7,29 @@ transport = "nethernet"
 endpoint = "127.0.0.1:19132"
 warmup_seconds = 30
 window_seconds = 60
-scenes = ["vista", "forest_water", "cave_surface", "dense_base", "block_entities", "crowd_200", "streaming_flight", "cold_join"]
+flight_speeds = [32, 64, 128, 256]
+detail_chunks = [8, 32, 64, 95]
+scenes = [
+    "vista_12",
+    "vista_32",
+    "vista_96_full",
+    "vista_96_lod",
+    "fly_32",
+    "fly_64",
+    "fly_96",
+    "mobs_500",
+    "armor_200",
+    "items_1024",
+    "particles_4000",
+    "particles_8000",
+    "tnt_1024",
+    "light_redstone",
+    "overdraw",
+    "hud_ui",
+    "cold_join",
+    "warm_join",
+    "block_entities",
+    "cave_surface",
+    "forest_water",
+    "dense_base",
+]

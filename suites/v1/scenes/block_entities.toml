@@ -1,8 +1,8 @@
 id = "block_entities"
-description = "Traverse the gallery of 512 paired storage blocks."
+description = "Traverse the gallery of chests, signs and banners."
 start = [1024, 69, -30]
 end = [1024, 69, 30]
 pitch = 12
 yaw = -45
-moving_anchor = false
-cold_start = false
+render_distance = 12
+track = "full_detail"

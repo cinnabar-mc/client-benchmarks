@@ -1,0 +1,9 @@
+id = "items_1024"
+render_distance = 12
+track = "full_detail"
+description = "A 32 by 32 field of unmerged dropped items within 48 blocks."
+start = [1792, 74, -32]
+end = [1792, 74, -32]
+pitch = 12
+yaw = 0
+items = 1024

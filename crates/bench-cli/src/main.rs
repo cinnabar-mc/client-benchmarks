@@ -43,6 +43,14 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Record one focused visit using PresentMon or Metal HUD on this machine.
+    Capture {
+        input: PathBuf,
+        #[arg(long)]
+        visit: u16,
+        #[arg(long)]
+        pid: u32,
+    },
     /// Import completed external captures from a plan directory.
     Run {
         input: PathBuf,
@@ -52,6 +60,8 @@ enum Command {
         #[arg(long)]
         diagnostics: bool,
     },
+    /// Show the server catalog or validate and reduce a measured server result.
+    Server { result: Option<PathBuf> },
     /// Generate a deterministic, fictional Windows session.
     Demo {
         #[arg(long)]
@@ -139,6 +149,7 @@ fn main() -> Result<()> {
                 out.as_deref(),
             )?;
         }
+        Command::Capture { input, visit, pid } => adapters::record(&input, visit, pid, native()?)?,
         Command::Run {
             input,
             out,
@@ -155,6 +166,20 @@ fn main() -> Result<()> {
                 reduced.pairs.len(),
                 b.diagnostics.len()
             );
+        }
+        Command::Server { result } => {
+            if let Some(path) = result {
+                let result: ServerBenchmarkResult = serde_json::from_reader(File::open(path)?)?;
+                let rates = result.reduce().map_err(anyhow::Error::msg)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"result":result,"metrics":rates})
+                    )?
+                );
+            } else {
+                println!("{}", serde_json::to_string_pretty(&*SERVER_SUITE)?);
+            }
         }
         Command::Demo { out } => demo::build()?.save(&out)?,
         Command::Inspect { bundle } => {

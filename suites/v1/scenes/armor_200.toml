@@ -1,0 +1,10 @@
+id = "armor_200"
+render_distance = 12
+track = "full_detail"
+description = "200 distinct skins with armor and nametags, continuously swinging within 48 blocks."
+start = [1536, 74, -32]
+end = [1536, 74, -32]
+pitch = 12
+yaw = 0
+actors = 200
+nametags = 200

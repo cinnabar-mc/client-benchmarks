@@ -1,0 +1,8 @@
+id = "hud_ui"
+render_distance = 12
+track = "full_detail"
+description = "Show sidebar, chat and three boss bars. Toggle inventory every five seconds."
+start = [3072, 74, -32]
+end = [3072, 74, -32]
+pitch = 12
+yaw = 0

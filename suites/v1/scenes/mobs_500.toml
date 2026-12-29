@@ -1,0 +1,9 @@
+id = "mobs_500"
+render_distance = 12
+track = "full_detail"
+description = "500 armored humanoids swinging continuously in staggered rows within 48 blocks."
+start = [1280, 74, -32]
+end = [1280, 74, -32]
+pitch = 12
+yaw = 0
+actors = 500

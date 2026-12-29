@@ -1,0 +1,8 @@
+id = "vista_96_full"
+render_distance = 96
+track = "full_detail"
+description = "Overlook the same valley, skyline and detail probes."
+start = [8, 146, 8]
+end = [8, 146, 8]
+pitch = 20
+yaw = 0

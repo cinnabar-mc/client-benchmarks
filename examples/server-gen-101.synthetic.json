@@ -1,0 +1,10 @@
+{
+  "case": "gen_101",
+  "seed": 8500081009970950196,
+  "chunks": 10201,
+  "wall_ms": 10201,
+  "cpu_ms": 40804,
+  "peak_rss_bytes": 2147483648,
+  "pipeline": {"lighting": true, "saved_to_tmpfs": true, "entity_spawning": false},
+  "parity": {"chunks": 7500, "exact_matches": 7425}
+}

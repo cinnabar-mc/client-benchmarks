@@ -1,0 +1,9 @@
+id = "fly_96"
+render_distance = 96
+track = "full_detail"
+description = "Move the hidden player anchor with the camera over uncached terrain."
+start = [4096, 115, 0]
+end = [4096, 115, 0]
+pitch = 20
+yaw = 0
+flight = true

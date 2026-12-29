@@ -40,6 +40,7 @@ fn csv_intervals(source: impl Read, column: &str, preamble: bool) -> Result<Vec<
             == 1,
         "ambiguous interval column"
     );
+    let frame_type = find("FrameType");
     let identity = [find("ProcessID"), find("SwapChainAddress")];
     let mut stream = None;
     let mut ms = vec![];
@@ -47,6 +48,16 @@ fn csv_intervals(source: impl Read, column: &str, preamble: bool) -> Result<Vec<
         let row = row?;
         ensure!(row.len() == header.len(), "truncated CSV row {}", i + 1);
         if !preamble {
+            if let Some(col) = frame_type {
+                ensure!(
+                    matches!(
+                        row[col].to_ascii_lowercase().as_str(),
+                        "application" | "app" | "native"
+                    ),
+                    "generated or unverified PresentMon FrameType on row {}",
+                    i + 1
+                );
+            }
             let id = identity.map(|pos| pos.map(|p| row[p].to_owned()));
             ensure!(
                 stream.get_or_insert(id.clone()) == &id,
@@ -114,6 +125,7 @@ mod tests {
     fn ambiguous_csv_or_bad_intervals_fail_closed() {
         for data in [
             "FPS\n100\n",
+            "FrameType,MsBetweenPresents\nApplication,10\nIntel XeSS-FG,7",
             "MsBetweenPresents\n0\n",
             "MsBetweenPresents\n1\n0",
             "MsBetweenPresents\nNaN",

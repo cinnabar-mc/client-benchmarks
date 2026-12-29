@@ -12,6 +12,7 @@ FPS: 999999 average | 1 1% low | 60 s measured
 Main thread: 13.25 ms median | 25.50 ms p99
 Render thread: 6.00 ms median | 8.00 ms p99
 GPU: not measured
+GPU passes (last timed frame, overlapping on Metal): gpu_terrain_solid 2.12 ms, private 0.25 ms
 Slowest stages (mean per frame): world_stream 2.50 ms, actor_preparation 4.20 ms, alice 1.22 ms
 Slow frames: 31 | hitches 7 | hard hitches 2
 Slowest stages before main ended (mean per hard hitch): world_stream 9.25 ms
@@ -30,6 +31,8 @@ fn native_report_redaction_is_a_projection() {
     assert_eq!((r.hitches, r.hard_hitches), (Some(7), Some(2)));
     assert_eq!(r.actor_preparation, Some(4.2));
     assert_eq!(r.render_tail, Some(1.23));
+    assert_eq!(r.frame_map[&Stage::RenderTail], 1.23);
+    assert_eq!(r.gpu_passes[&Stage::GpuTerrainSolid], 2.12);
     assert_eq!(r.input_pacing_wait, Some(0.42));
     assert_eq!(r.slowest_stages[&Stage::WorldStream], 2.50);
     assert_eq!(r.hard_hitch_stages[&Stage::WorldStream], 9.25);

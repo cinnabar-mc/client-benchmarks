@@ -3,3 +3,6 @@
 *.csv
 *.log
 .DS_Store
+*.cbench.zip
+**/performance.txt
+/input/

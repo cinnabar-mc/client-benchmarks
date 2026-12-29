@@ -81,7 +81,7 @@ fn four_visits_require_full_separation_and_three_percent() {
     assert!(compare(&[120., f64::NAN], &[100., 101.]).is_err());
 }
 fn observation() -> Observation {
-    let s = Profile::Competitive1080.settings();
+    let s = Profile::Competitive1080.settings(Scene::Armor200);
     Observation {
         wall_ms: Some(60_000),
         settings: Some(s),
@@ -90,9 +90,17 @@ fn observation() -> Observation {
             render_scale_percent: s.render_scale_percent,
             visible_actors: s.entity_cap,
             msaa_samples: s.msaa_samples,
-            towers_visible: [true; 3],
+            visible_nametags: 200,
+            visible_items: 0,
+            visible_particles: 0,
+            distance_probes: [true; 4],
+            detail_probes: [true; 4],
+            image_diff_bp: None,
         }),
         join_ms: None,
+        flight: None,
+        generated_frames: Some(0),
+        unfocused_frames: Some(0),
     }
 }
 fn session() -> Manifest {
@@ -101,7 +109,7 @@ fn session() -> Manifest {
         profile: Profile::Competitive1080,
         collector: Collector::Presentmon,
         clients: vec![Client::Cinnabar, Client::Perlin],
-        scenes: vec![Scene::Vista],
+        scenes: vec![Scene::Armor200],
     };
     let visits = plan
         .schedule()
@@ -139,12 +147,18 @@ fn session() -> Manifest {
 
 #[test]
 fn suite_assets_and_both_profiles_parse() {
-    assert_eq!(SUITE.scenes.len(), 8);
+    assert_eq!(SUITE.scenes, Scene::ALL);
     for s in &SUITE.scenes {
         assert_eq!(s.rail().id, *s);
     }
-    assert_eq!(Profile::Competitive1440.settings().height, 1440);
-    assert_eq!(Profile::Competitive1080.settings().height, 1080);
+    assert_eq!(
+        Profile::Competitive1440.settings(Scene::Armor200).height,
+        1440
+    );
+    assert_eq!(
+        Profile::Competitive1080.settings(Scene::Armor200).height,
+        1080
+    );
     let census: toml::Value =
         toml::from_str(include_str!("../../../suites/v1/optical-census.toml")).unwrap();
     let count: i64 = census["actor_grid"]
@@ -155,7 +169,11 @@ fn suite_assets_and_both_profiles_parse() {
         .product();
     assert_eq!(
         count,
-        i64::from(Profile::Competitive1080.settings().entity_cap)
+        i64::from(
+            Profile::Competitive1080
+                .settings(Scene::Armor200)
+                .entity_cap
+        )
     );
 }
 
@@ -229,14 +247,14 @@ fn optical_evidence_catches_silent_caps_and_missing_objects() {
     c.visible_actors = 128;
     c.vertical_fov = 90;
     c.msaa_samples = 2;
-    c.towers_visible[2] = false;
+    c.distance_probes[0] = false;
     c.render_scale_percent = 80;
-    let g = ParityGateResult::check(Profile::Competitive1080, &obs);
+    let g = ParityGateResult::check(Profile::Competitive1080, Scene::Armor200, &obs);
     assert_eq!(g.outcome, RunOutcome::Unmatched);
     assert_eq!(g.issues.len(), 5);
     obs.census = None;
     assert_eq!(
-        ParityGateResult::check(Profile::Competitive1080, &obs).issues,
+        ParityGateResult::check(Profile::Competitive1080, Scene::Armor200, &obs).issues,
         [Issue::MissingCensus]
     );
 }
@@ -312,4 +330,222 @@ fn no_free_form_identity_or_settings_fields() {
     let mut v = baseline["hardware"].clone();
     v["cpu"] = json!("/Users/alice");
     assert!(serde_json::from_value::<HardwareProfile>(v).is_err());
+}
+
+fn workload(scene: Scene) -> Manifest {
+    let mut m = session();
+    m.plan.scenes = vec![scene];
+    let rail = scene.rail();
+    m.visits = m
+        .plan
+        .schedule()
+        .unwrap()
+        .into_iter()
+        .map(|slot| {
+            let mut obs = observation();
+            obs.settings = Some(m.plan.profile.settings(scene));
+            let c = obs.census.as_mut().unwrap();
+            c.visible_actors = rail.actors;
+            c.visible_nametags = rail.nametags;
+            c.visible_items = rail.items;
+            c.visible_particles = rail.particles;
+            if rail.track == Track::Lod {
+                c.detail_probes = [false; 4];
+                c.image_diff_bp = Some(slot.number * 20);
+                obs.settings.as_mut().unwrap().far_terrain = true;
+            }
+            if rail.join {
+                obs.join_ms = Some(4100);
+            }
+            if let Some(speed) = slot.speed_bps {
+                let demand = demanded_columns_per_sec(rail.render_distance, speed) as u32;
+                obs.flight = Some(FlightObservation {
+                    server_columns_per_s: demand * 2,
+                    visible_columns: demand * 60,
+                    min_complete_bp: 9900,
+                    p99_visible_ms: 1000,
+                });
+            }
+            let mut ms = vec![20.; 3000];
+            ms[0] += f64::from(slot.number);
+            Visit {
+                slot,
+                observation: obs,
+                frames: Some(FrameIntervals::try_from(ms).unwrap()),
+            }
+        })
+        .collect();
+    m
+}
+
+#[test]
+fn full_detail_probes_and_memory_guard_cannot_be_bypassed() {
+    let mut m = workload(Scene::Vista96Full);
+    assert!(m.reduce().unwrap().pairs.len() == 1);
+    for i in 0..4 {
+        m.visits[i]
+            .observation
+            .census
+            .as_mut()
+            .unwrap()
+            .detail_probes[i] = false;
+    }
+    m.visits[0]
+        .observation
+        .settings
+        .as_mut()
+        .unwrap()
+        .streaming_memory_guard = true;
+    m.visits[1]
+        .observation
+        .settings
+        .as_mut()
+        .unwrap()
+        .far_terrain = true;
+    let r = m.reduce().unwrap();
+    assert!(r.pairs.is_empty());
+    for v in &r.visits {
+        assert!(v.gate.issues.contains(&Issue::Detail));
+    }
+    assert!(r.visits[0].gate.issues.contains(&Issue::MemoryGuard));
+    assert!(r.visits[1].gate.issues.contains(&Issue::FarTerrain));
+}
+#[test]
+fn lod_has_its_own_image_score_and_cannot_win_full_detail() {
+    let mut m = workload(Scene::Vista96Lod);
+    let r = m.reduce().unwrap();
+    assert_eq!(r.lod[0].worst_image_diff_bp, 80);
+    assert!(r.pairs.is_empty() && r.pooled.is_empty());
+    m.visits[0]
+        .observation
+        .census
+        .as_mut()
+        .unwrap()
+        .image_diff_bp = None;
+    let r = m.reduce().unwrap();
+    assert!(r.lod.is_empty());
+    assert!(r.visits[0].gate.issues.contains(&Issue::ImageDiff));
+}
+#[test]
+fn exactly_one_percent_short_is_allowed_and_drawn_counts_survive_rejection() {
+    use Scene::*;
+    for (scene, issue, count) in [
+        (Mobs500, Issue::EntityCap, 495),
+        (Armor200, Issue::Nametags, 198),
+        (Items1024, Issue::Items, 1014),
+        (Particles4000, Issue::Particles, 3960),
+        (Particles8000, Issue::Particles, 7920),
+    ] {
+        let mut m = workload(scene);
+        let set_count = |c: &mut OpticalCensusReport, n: u16| match scene {
+            Mobs500 => c.visible_actors = n,
+            Armor200 => c.visible_nametags = n,
+            Items1024 => c.visible_items = n,
+            _ => c.visible_particles = n,
+        };
+        set_count(m.visits[1].observation.census.as_mut().unwrap(), count);
+        assert_eq!(m.reduce().unwrap().pairs.len(), 1);
+        set_count(m.visits[1].observation.census.as_mut().unwrap(), count - 1);
+        let r = m.reduce().unwrap();
+        assert!(r.pairs.is_empty());
+        assert_eq!(r.visits[1].gate.outcome, RunOutcome::Unmatched);
+        assert!(r.visits[1].gate.issues.contains(&issue));
+        assert_eq!(
+            r.visits[1].observation.census,
+            m.visits[1].observation.census
+        );
+    }
+}
+#[test]
+fn generated_frames_fail_and_focus_loss_withholds_scores() {
+    let mut m = session();
+    m.visits[0].observation.generated_frames = Some(1);
+    m.visits[1].observation.unfocused_frames = Some(1);
+    m.visits[2].observation.generated_frames = None;
+    let r = m.reduce().unwrap();
+    assert!(r.pairs.is_empty());
+    assert_eq!(r.visits[0].gate.outcome, RunOutcome::Invalid);
+    assert_eq!(r.visits[1].gate.issues, [Issue::Unfocused]);
+    assert_eq!(r.visits[2].gate.issues, [Issue::MissingFrameFlags]);
+}
+#[test]
+fn flight_ladder_requires_optical_evidence_and_twice_the_demand() {
+    close(demanded_columns_per_sec(96, 128), 1544.);
+    close(demanded_columns_per_sec(96, 256), 3088.);
+    let mut m = workload(Scene::Fly96);
+    assert_eq!(m.visits.len(), 16);
+    let r = m.reduce().unwrap();
+    assert!(r.pairs.is_empty() && r.pooled.is_empty());
+    assert_eq!(r.flights[0].max_sustainable_bps, Some(256));
+    close(r.flights[0].visible_columns_per_sec.unwrap(), 3088.);
+    m.visits[12]
+        .observation
+        .flight
+        .as_mut()
+        .unwrap()
+        .server_columns_per_s = 6175;
+    m.visits[8]
+        .observation
+        .flight
+        .as_mut()
+        .unwrap()
+        .min_complete_bp = 9899;
+    m.visits[4]
+        .observation
+        .flight
+        .as_mut()
+        .unwrap()
+        .p99_visible_ms = 1001;
+    m.visits[0]
+        .observation
+        .flight
+        .as_mut()
+        .unwrap()
+        .visible_columns = 101;
+    let r = m.reduce().unwrap();
+    assert!(r.flights.iter().all(|l| l.steps[3].server_limited));
+    assert_eq!(r.flights[0].max_sustainable_bps, Some(32));
+    close(r.flights[0].visible_columns_per_sec.unwrap(), 101. / 60.);
+    assert_eq!(r.flights[1].max_sustainable_bps, Some(128));
+    assert!(r.flights[0].steps[0].frames.unwrap().p99_ms > 0.);
+    m.visits[0].observation.flight = None;
+    assert_eq!(m.reduce().unwrap().flights[0].max_sustainable_bps, None);
+}
+#[test]
+fn all_flight_distances_expand_into_independent_ladders() {
+    for (scene, rd) in [(Scene::Fly32, 32), (Scene::Fly64, 64), (Scene::Fly96, 96)] {
+        assert_eq!(scene.rail().render_distance, rd);
+        let m = workload(scene);
+        let speeds: Vec<_> = m
+            .visits
+            .iter()
+            .step_by(4)
+            .map(|v| v.slot.speed_bps.unwrap())
+            .collect();
+        assert_eq!(speeds, [32, 64, 128, 256]);
+    }
+}
+#[test]
+fn cold_and_warm_joins_require_latency_and_never_decide_fps_wins() {
+    for scene in [Scene::ColdJoin, Scene::WarmJoin] {
+        let mut m = workload(scene);
+        let r = m.reduce().unwrap();
+        assert!(r.pairs.is_empty() && !r.pooled.is_empty());
+        m.visits[1].observation.join_ms = None;
+        assert_eq!(m.reduce().unwrap().visits[1].gate.issues, [Issue::JoinTime]);
+    }
+}
+
+#[test]
+fn flight_cannot_count_more_new_columns_than_were_demanded() {
+    let mut m = workload(Scene::Fly32);
+    m.visits[0]
+        .observation
+        .flight
+        .as_mut()
+        .unwrap()
+        .visible_columns += 1;
+    let r = m.reduce().unwrap();
+    assert!(r.visits[0].gate.issues.contains(&Issue::FlightEvidence));
+    assert!(r.flights.iter().all(|l| !l.steps[0].sustainable));
 }

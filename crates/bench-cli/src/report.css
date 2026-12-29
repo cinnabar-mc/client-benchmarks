@@ -1,4 +1,4 @@
-:root{color-scheme:light dark;--ink:var(--foreground,light-dark(#13272d,#eff5f6));--dim:var(--muted-foreground,light-dark(#536369,#a6b8bf));--line:var(--border,light-dark(#dae2e5,#324147));--green:var(--success,light-dark(#08624d,#72dab7))}
+:root{color-scheme:light dark;--ink:var(--foreground,light-dark(#13272d,#eff5f6));--dim:var(--muted-foreground,light-dark(#536369,#a6b8bf));--line:var(--border,light-dark(#dae2e5,#324147));--green:light-dark(#08624d,#72dab7)}
 *{box-sizing:border-box}
 body{color:var(--ink);font:15px/1.5 var(--font-sans,system-ui,sans-serif);font-variant-numeric:tabular-nums}
 main{max-width:1080px;margin:auto}
@@ -10,9 +10,9 @@ h1 span,p,footer{color:var(--dim)}
 h2{font-size:22px;letter-spacing:-.03em;margin:30px 0 6px}
 h3{font-size:15px;margin:12px 0 6px}
 p{margin:4px 0 10px}
-.warning{font-weight:650;color:var(--warning,light-dark(#894205,#ffce8d));margin:14px 0}
+.warning{font-weight:650;color:light-dark(#894205,#ffce8d);margin:14px 0}
 article,details{padding:14px 0;border-bottom:1px solid var(--line)}
-article .row b,summary{text-transform:capitalize}
+article .row b{text-transform:capitalize}
 article strong{color:var(--green)}
 .series{display:grid;grid-template-columns:8em 1fr 3.5em;align-items:center;gap:10px;font-size:14px;margin-top:4px}
 .series b{text-align:right}
@@ -31,3 +31,4 @@ summary:hover{color:var(--green)}
 details p,footer{margin:16px 0 8px;font-size:13px}
 footer{padding:16px 0}
 @media print{.scroll{overflow:visible}table{font-size:9px}article,tr{break-inside:avoid}}
+a{color:var(--green);text-underline-offset:3px}

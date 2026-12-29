@@ -7,7 +7,7 @@ pub fn html(b: &Bundle) -> anyhow::Result<String> {
     let m = &b.manifest;
     let r = m.reduce().map_err(anyhow::Error::msg)?;
     let h = &m.hardware;
-    let s = m.plan.profile.settings();
+    let s = m.plan.profile.settings(m.plan.scenes[0]);
     let mut out = String::from(
         "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Client Benchmarks · Bedrock session</title><style>",
     );
@@ -57,7 +57,7 @@ pub fn html(b: &Bundle) -> anyhow::Result<String> {
     if withheld != 0 {
         write!(
             out,
-            "<p class=warning>{withheld} visits failed checks. Affected scenes are excluded. See the visit log.</p>"
+            "<p class=warning>{withheld} visits failed checks. Affected comparisons are excluded. See the visit log.</p>"
         )?;
     }
     out.push_str("<h2>Paired wins</h2><p>Median of visit averages in FPS. A win requires full separation and a lead of at least 3%.</p>");
@@ -128,6 +128,7 @@ pub fn html(b: &Bundle) -> anyhow::Result<String> {
         }
     }
     out.push_str("</tbody></table></div>");
+    specialty_tables(&mut out, &r)?;
     if !b.diagnostics.is_empty() {
         out.push_str("<h2>Cinnabar diagnostics</h2><p>Optional client observations. Lanes and stages may overlap. These values never affect the scores.</p>");
         for v in &m.visits {
@@ -158,7 +159,7 @@ pub fn html(b: &Bundle) -> anyhow::Result<String> {
             a.hitches_per_minute
         )?;
     }
-    out.push_str("</tbody></table></div><h2>Visit log</h2><div class=scroll><table><thead><tr><th>Visit<th>Outcome<th>Checks<th>Avg FPS<th>Join ms</thead><tbody>");
+    out.push_str("</tbody></table></div><h2>Visit log</h2><div class=scroll><table><thead><tr><th>Visit<th>Outcome<th>Checks<th>Avg FPS<th>Join ms<th>RD<th>Actors<th>Tags<th>Items<th>Particles</thead><tbody>");
     for (v, raw) in r.visits.iter().zip(&m.visits) {
         let issues = v
             .gate
@@ -170,22 +171,38 @@ pub fn html(b: &Bundle) -> anyhow::Result<String> {
         write!(
             out,
             "<tr><td>{}<td>{:?}<td>{issues}<td>{}<td>{}",
-            v.slot.id(),
+            if b.diagnostics.contains_key(&v.slot.number) {
+                format!(
+                    "<a href='#diagnostic-{}'>{}</a>",
+                    v.slot.number,
+                    v.slot.id()
+                )
+            } else {
+                v.slot.id()
+            },
             v.gate.outcome,
             v.metrics
                 .map_or("—".into(), |a| format!("{:.1}", a.avg_fps)),
             display(raw.observation.join_ms)
         )?;
+        if let Some(c) = raw.observation.census {
+            write!(
+                out,
+                "<td>{}<td>{}<td>{}<td>{}<td>{}",
+                raw.slot.scene.rail().render_distance,
+                c.visible_actors,
+                c.visible_nametags,
+                c.visible_items,
+                c.visible_particles
+            )?;
+        } else {
+            out.push_str("<td colspan=5>Missing census");
+        }
     }
     write!(
         out,
-        "</tbody></table></div><footer>Target · {}° vertical · {}% render scale · {} chunks · {} actors · {}× MSAA · VSync off<br>Unastar revision <code>{}</code><br>Founded by Cinnabar developers · MIT OR Apache-2.0</footer></main></html>",
-        s.vertical_fov,
-        s.render_scale_percent,
-        s.granted_chunks,
-        s.entity_cap,
-        s.msaa_samples,
-        SUITE.server_revision
+        "</tbody></table></div><footer>Target · {}° vertical · {}% render scale · {}× MSAA · VSync off<br>Unastar revision <code>{}</code><br>Founded by Cinnabar developers · MIT OR Apache-2.0</footer></main></html>",
+        s.vertical_fov, s.render_scale_percent, s.msaa_samples, SUITE.server_revision
     )?;
     Ok(out)
 }
@@ -213,7 +230,11 @@ fn diagnostic(out: &mut String, slot: Slot, d: &DiagnosticStageReport) -> std::f
     if let Some((name, t)) = longest {
         write!(out, " · {name} {:.2} ms median", t.median_ms)?;
     }
-    out.push_str("</summary><div class=scroll><table><thead><tr><th>Lane<th>Median ms<th>p99 ms</thead><tbody>");
+    write!(
+        out,
+        "</summary><div class=scroll id=diagnostic-{}><table><thead><tr><th>Lane<th>Median ms<th>p99 ms</thead><tbody>",
+        slot.number
+    )?;
     for (name, timing) in lanes {
         if let Some(t) = timing {
             write!(
@@ -224,7 +245,8 @@ fn diagnostic(out: &mut String, slot: Slot, d: &DiagnosticStageReport) -> std::f
         }
     }
     out.push_str("</tbody></table></div>");
-    let mut stages = d.slowest_stages.clone();
+    let mut stages = d.frame_map.clone();
+    stages.extend(&d.slowest_stages);
     for (stage, time) in [
         (Stage::ActorPreparation, d.actor_preparation),
         (Stage::RenderTail, d.render_tail),
@@ -237,6 +259,7 @@ fn diagnostic(out: &mut String, slot: Slot, d: &DiagnosticStageReport) -> std::f
     for (title, group) in [
         ("Mean per frame", &stages),
         ("Mean per hard hitch", &d.hard_hitch_stages),
+        ("GPU passes · last timed frame, may overlap", &d.gpu_passes),
     ] {
         if group.is_empty() {
             continue;
@@ -261,4 +284,69 @@ fn diagnostic(out: &mut String, slot: Slot, d: &DiagnosticStageReport) -> std::f
         display(d.chunks),
         display(d.ui_draws)
     )
+}
+
+fn specialty_tables(out: &mut String, r: &Reduction) -> std::fmt::Result {
+    if !r.lod.is_empty() {
+        out.push_str("<h2>LOD track</h2><p>Separate from full detail. Lower image error is better.</p><div class=scroll><table><thead><tr><th>Scene<th>Client<th>Avg FPS<th>p99 ms<th>Worst image difference</thead><tbody>");
+        for lod in &r.lod {
+            let s = &lod.summary;
+            write!(
+                out,
+                "<tr><td>{}<td>{}<td>{:.1}<td>{:.2}<td>{:.2}%",
+                s.scene.name(),
+                s.client.name(),
+                s.metrics.avg_fps,
+                s.metrics.p99_ms,
+                f64::from(lod.worst_image_diff_bp) / 100.
+            )?;
+        }
+        out.push_str("</tbody></table></div>");
+    }
+    if !r.flights.is_empty() {
+        out.push_str("<h2>Chunk loading</h2><p>Highest speed sustaining at least 99% of the visible disc and p99 visibility within 1 s. Server capacity must reach twice the demand.</p>");
+        for ladder in &r.flights {
+            write!(
+                out,
+                "<details><summary>{} · RD {} · ",
+                ladder.client.name(),
+                ladder.scene.rail().render_distance
+            )?;
+            if let (Some(speed), Some(rate)) =
+                (ladder.max_sustainable_bps, ladder.visible_columns_per_sec)
+            {
+                write!(out, "{speed} blocks/s · {rate:.1} visible columns/s")?;
+            } else {
+                out.push_str("No qualifying speed");
+            }
+            out.push_str("</summary><div class=scroll><table><thead><tr><th>Blocks/s<th>Demand/s<th>Visible/s<th>Complete<th>p99 visible ms<th>p99 frame ms<th>Hitches<th>Status</thead><tbody>");
+            for step in &ladder.steps {
+                let status = if step.server_limited {
+                    "Server limited"
+                } else if step.frames.is_none() {
+                    "Withheld"
+                } else if step.sustainable {
+                    "Sustained"
+                } else {
+                    "Below target"
+                };
+                write!(
+                    out,
+                    "<tr><td>{}<td>{}<td>{}<td>{}<td>{}<td>{}<td>{}<td>{status}",
+                    step.speed_bps,
+                    step.demanded_columns_per_sec,
+                    step.visible_columns_per_sec
+                        .map_or("—".into(), |n| format!("{n:.1}")),
+                    step.min_complete_bp
+                        .map_or("—".into(), |n| format!("{:.2}%", f64::from(n) / 100.)),
+                    display(step.p99_visible_ms),
+                    step.frames
+                        .map_or("—".into(), |m| format!("{:.2}", m.p99_ms)),
+                    step.frames.map_or("—".into(), |m| m.hitches.to_string())
+                )?;
+            }
+            out.push_str("</tbody></table></div></details>");
+        }
+    }
+    Ok(())
 }

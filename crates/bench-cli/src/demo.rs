@@ -11,7 +11,7 @@ pub fn build() -> Result<Bundle> {
         profile: Profile::Competitive1080,
         collector: Collector::Presentmon,
         clients: vec![Client::Cinnabar, Client::Perlin],
-        scenes: vec![Crowd200, DenseBase, Vista, StreamingFlight],
+        scenes: vec![Armor200, DenseBase, Vista12, CaveSurface, Vista96Lod, Fly96],
     };
     let hardware = HardwareProfile {
         os: Platform::Windows,
@@ -20,27 +20,60 @@ pub fn build() -> Result<Bundle> {
         ram_gib: 32,
         refresh_hz: 144,
     };
-    let s = plan.profile.settings();
-    let observation = Observation {
-        wall_ms: Some(u32::from(SUITE.window_seconds) * 1000),
-        settings: Some(s),
-        census: Some(OpticalCensusReport {
-            vertical_fov: s.vertical_fov,
-            render_scale_percent: s.render_scale_percent,
-            visible_actors: s.entity_cap,
-            msaa_samples: s.msaa_samples,
-            towers_visible: [true; 3],
-        }),
-        join_ms: None,
-    };
     let mut visits = Vec::new();
     let mut diagnostics = BTreeMap::new();
     for slot in plan.schedule().map_err(anyhow::Error::msg)? {
+        let rail = slot.scene.rail();
+        let s = plan.profile.settings(slot.scene);
+        let observation = Observation {
+            wall_ms: Some(u32::from(SUITE.window_seconds) * 1000),
+            settings: Some(s),
+            census: Some(OpticalCensusReport {
+                vertical_fov: s.vertical_fov,
+                render_scale_percent: s.render_scale_percent,
+                visible_actors: rail.actors,
+                visible_nametags: rail.nametags,
+                visible_items: rail.items,
+                visible_particles: rail.particles,
+                msaa_samples: s.msaa_samples,
+                distance_probes: [true; 4],
+                detail_probes: [true; 4],
+                image_diff_bp: (rail.track == Track::Lod).then_some(
+                    if slot.client == Client::Cinnabar {
+                        420
+                    } else {
+                        365
+                    },
+                ),
+            }),
+            generated_frames: Some(0),
+            unfocused_frames: Some(0),
+            join_ms: None,
+            flight: slot.speed_bps.map(|speed| {
+                let sustainable = speed
+                    <= if slot.client == Client::Cinnabar {
+                        64
+                    } else {
+                        128
+                    };
+                let demand = demanded_columns_per_sec(rail.render_distance, speed);
+                let visible_fraction = if sustainable { 0.997 } else { 0.92 };
+                FlightObservation {
+                    server_columns_per_s: 5000,
+                    visible_columns: (demand * f64::from(SUITE.window_seconds) * visible_fraction)
+                        as u32,
+                    min_complete_bp: if sustainable { 9960 } else { 9230 },
+                    p99_visible_ms: if sustainable { 590 } else { 1330 },
+                }
+            }),
+        };
         let fps = match slot.scene {
-            Crowd200 => [54, 76, 75, 56],
+            Armor200 => [54, 76, 75, 56],
             DenseBase => [71, 86, 88, 72],
-            Vista => [123, 122, 125, 124],
-            StreamingFlight => [81, 73, 72, 80],
+            Vista12 => [123, 122, 125, 124],
+            CaveSurface => [81, 73, 72, 80],
+            Vista96Lod => [48, 55, 54, 49],
+            Fly96 => [49, 52, 51, 50],
             _ => unreachable!(),
         }[usize::from(slot.number - 1) % 4];
         let count = fps * usize::from(SUITE.window_seconds);
@@ -66,11 +99,11 @@ pub fn build() -> Result<Bundle> {
         let frames = FrameIntervals::try_from(samples).map_err(anyhow::Error::msg)?;
         visits.push(Visit {
             slot,
-            observation: observation.clone(),
+            observation,
             frames: Some(frames),
         });
-        if slot.client == Client::Cinnabar && matches!(slot.scene, Crowd200 | DenseBase) {
-            let crowd = slot.scene == Crowd200;
+        if slot.client == Client::Cinnabar && matches!(slot.scene, Armor200 | DenseBase) {
+            let crowd = slot.scene == Armor200;
             let actor = if crowd { 8.42 } else { 2.15 };
             let render = if crowd { 9.36 } else { 12.95 };
             let main = if crowd { 17.81 } else { 10.37 };
@@ -100,6 +133,7 @@ pub fn build() -> Result<Bundle> {
                     hard_hitches: Some(2),
                     chunks: Some(441),
                     ui_draws: Some(28),
+                    ..Default::default()
                 },
             );
         }

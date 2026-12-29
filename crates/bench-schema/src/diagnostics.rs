@@ -61,6 +61,75 @@ pub enum Stage {
     RenderPrepare,
     RenderSetup,
     FramePacingLateness,
+    ActorSessionSetup,
+    PackReload,
+    ActorGeometrySetup,
+    ActorArtworkSetup,
+    ActorEquipmentSetup,
+    WorldServiceReclaim,
+    RenderQueueApplication,
+    IndirectPreparation,
+    TransparentPreparation,
+    TransparentWorker,
+    OpaqueDiagnostics,
+    OpaqueBatchPlanning,
+    AcceptanceTelemetry,
+    UpdateMaintenance,
+    ActorBodySampling,
+    ActorPoseSampling,
+    ActorBodyPlacement,
+    ActorEffects,
+    ActorInputs,
+    ActorHandReadiness,
+    ShaderpackGeometry,
+    ShaderpackUniforms,
+    ShaderpackRecord,
+    RenderDevicePoll,
+    RenderExtractCommands,
+    RenderPrepareAssets,
+    RenderPrepareViews,
+    RenderCreateSurfaces,
+    RenderFinish,
+    RenderHandoff,
+    InputAge,
+    GpuFrameCompletionLatency,
+    GpuIdle,
+    GpuShadows,
+    GpuUiRaster,
+    GpuUiModel,
+    GpuUiComposite,
+    GpuUiInvert,
+    GpuUiBackdrop,
+    GpuHand,
+    GpuPost,
+    GpuTonemapping,
+    GpuFxaa,
+    GpuBlit,
+    GpuCullEarly,
+    GpuCullHiz,
+    GpuCullRaster,
+    GpuCullLate,
+    GpuTerrainLate,
+    GpuTerrainOpaque,
+    GpuTerrainTransparent,
+    GpuTerrainSolid,
+    GpuTerrainCutout,
+    GpuTerrainModel,
+    GpuTerrainDepthLiquid,
+    GpuOpaqueOther,
+    GpuParticles,
+    GpuSky,
+    GpuPanorama,
+    GpuModPrimitives,
+    GpuFarTerrain,
+    GpuShaderpackExpansion,
+    GpuShaderpackShadow,
+    GpuShaderpackOpaque,
+    GpuShaderpackDeferred,
+    GpuShaderpackTranslucent,
+    GpuShaderpackComposite,
+    Opaque,
+    Transparent,
 }
 
 impl Stage {
@@ -97,6 +166,10 @@ pub struct DiagnosticStageReport {
     pub slowest_stages: BTreeMap<Stage, f64>,
     #[serde(default)]
     pub hard_hitch_stages: BTreeMap<Stage, f64>,
+    #[serde(default)]
+    pub frame_map: BTreeMap<Stage, f64>,
+    #[serde(default)]
+    pub gpu_passes: BTreeMap<Stage, f64>,
     pub actor_preparation: Option<f64>,
     pub render_tail: Option<f64>,
     pub input_pacing_wait: Option<f64>,
@@ -124,6 +197,8 @@ impl DiagnosticStageReport {
             .slowest_stages
             .values()
             .chain(self.hard_hitch_stages.values())
+            .chain(self.frame_map.values())
+            .chain(self.gpu_passes.values())
             .chain(
                 [
                     self.actor_preparation,
@@ -167,7 +242,7 @@ impl DiagnosticStageReport {
             }
             if section == "[Critical-path frame map]" {
                 if let Some(row) = line.strip_prefix("- ") {
-                    report.stage(row, false, false)?;
+                    report.stage(row, Group::FrameMap)?;
                 }
                 continue;
             }
@@ -191,12 +266,21 @@ impl DiagnosticStageReport {
                 ("[Last 60 seconds]", "GPU") => report.gpu = lane(value)?,
                 ("[Last 60 seconds]", "Slowest stages (mean per frame)") => {
                     for row in value.split(", ") {
-                        report.stage(row, true, false)?;
+                        report.stage(row, Group::Slowest)?;
                     }
                 }
                 ("[Last 60 seconds]", "Slowest stages before main ended (mean per hard hitch)") => {
                     for row in value.split(", ") {
-                        report.stage(row, true, true)?;
+                        report.stage(row, Group::HardHitch)?;
+                    }
+                }
+                (
+                    "[Last 60 seconds]",
+                    "GPU passes (last timed frame)"
+                    | "GPU passes (last timed frame, overlapping on Metal)",
+                ) => {
+                    for row in value.split(", ") {
+                        report.stage(row, Group::Gpu)?;
                     }
                 }
                 ("[Last 60 seconds]", "Slow frames") => {
@@ -218,7 +302,7 @@ impl DiagnosticStageReport {
         Ok(report)
     }
 
-    fn stage(&mut self, row: &str, listed: bool, hard: bool) -> Validation<()> {
+    fn stage(&mut self, row: &str, group: Group) -> Validation<()> {
         let Some((name, value)) = row.split_once(' ') else {
             return Ok(());
         };
@@ -228,12 +312,21 @@ impl DiagnosticStageReport {
             return Ok(());
         };
         let ms = millis(value)?;
-        if hard {
-            self.hard_hitch_stages.insert(stage, ms);
-            return Ok(());
-        }
-        if listed {
-            self.slowest_stages.insert(stage, ms);
+        match group {
+            Group::HardHitch => {
+                self.hard_hitch_stages.insert(stage, ms);
+                return Ok(());
+            }
+            Group::Gpu => {
+                self.gpu_passes.insert(stage, ms);
+                return Ok(());
+            }
+            Group::Slowest => {
+                self.slowest_stages.insert(stage, ms);
+            }
+            Group::FrameMap => {
+                self.frame_map.insert(stage, ms);
+            }
         }
         match stage {
             Stage::ActorPreparation => self.actor_preparation = Some(ms),
@@ -243,6 +336,13 @@ impl DiagnosticStageReport {
         }
         Ok(())
     }
+}
+
+enum Group {
+    FrameMap,
+    Slowest,
+    HardHitch,
+    Gpu,
 }
 
 fn millis(s: &str) -> Validation<f64> {
