@@ -6,7 +6,7 @@ The Cinnabar team also maintains [Unastar](https://github.com/cinnabar-mc/axolot
 
 Compare shipping Cinnabar and Perlin clients, and optionally Retail Bedrock, on one machine against local Unastar 1.26.70 over NetherNet. External frame intervals decide the result. A Cinnabar performance report can explain a slow visit without contributing a single frame to its score.
 
-**Local scaffold.** The CLI plans visits, records a selected Windows or macOS process, imports external traces on three operating systems, checks evidence and writes offline reports. Operators supply clients, a pinned server, world snapshots and optical observations. Automatic world construction, rail execution, screenshot analysis, server load generation and public verification are pending. No live result is claimed.
+**Local scaffold.** The CLI plans visits, records a selected Windows or macOS process, imports external traces on three operating systems, checks evidence and writes offline reports. Operators supply clients, a pinned server, world snapshots and optical observations. Automatic world construction, rail execution, screenshot analysis and public verification are pending. No live result is claimed.
 
 ## Try it
 
@@ -20,7 +20,10 @@ client-benchmarks reduce demo.cbench.zip > metrics.json
 client-benchmarks report demo.cbench.zip --out report.html
 client-benchmarks server
 client-benchmarks server examples/server-gen-101.synthetic.json
+client-benchmarks server-run --case mobs --mobs 500 --ticks 60 --out mobs-500
 ```
+
+See the [server runner](crates/bench-server/README.md) for Unastar and BDS prerequisites, parity samples and timing differences.
 
 Open the [fictional Windows RX 570 report](examples/windows-rx570.synthetic.html). Its 36 visits cover full-detail wins, a tie, an LOD comparison and a flight ladder. Expand a Cinnabar visit for stage times. Output paths must be new.
 
