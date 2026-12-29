@@ -261,6 +261,52 @@ fn planning_pins_local_server_and_capture_refuses_overwrite() {
     assert_eq!(fs::read(file).unwrap(), before);
 }
 
+/// Client order of a one-scene plan created with the given extra arguments.
+fn planned_order(args: &[&str]) -> Vec<Client> {
+    let dir = tempfile::tempdir().unwrap();
+    let base = ["plan", "--scenes", "vista_12", "--out", "input"];
+    ok(dir.path(), &[&base, args].concat());
+    let plan = fs::read(dir.path().join("input/plan.json")).unwrap();
+    let plan: Plan = serde_json::from_slice(&plan).unwrap();
+    let slots = plan.schedule().unwrap();
+    slots.iter().map(|slot| slot.client).collect()
+}
+
+#[test]
+fn default_plan_compares_cinnabar_and_perlin() {
+    use Client::*;
+    assert_eq!(planned_order(&[]), [Cinnabar, Perlin, Perlin, Cinnabar]);
+}
+
+#[test]
+fn with_retail_adds_retail_once() {
+    use Client::*;
+    let square = [
+        Cinnabar, Perlin, Retail, Perlin, Retail, Cinnabar, Retail, Cinnabar, Perlin,
+    ];
+    let all = "cinnabar,perlin,retail";
+    for args in [
+        &["--with-retail"][..],
+        &["--clients", all],
+        &["--clients", all, "--with-retail"],
+    ] {
+        assert_eq!(planned_order(args), square, "{args:?}");
+    }
+}
+
+#[test]
+fn explicit_clients_override_the_default() {
+    use Client::*;
+    assert_eq!(
+        planned_order(&["--clients", "retail,cinnabar"]),
+        [Retail, Cinnabar, Cinnabar, Retail]
+    );
+    assert_eq!(
+        planned_order(&["--clients", "perlin", "--with-retail"]),
+        [Perlin, Retail, Retail, Perlin]
+    );
+}
+
 fn report_from_input(root: &Path) -> String {
     ok(
         root,

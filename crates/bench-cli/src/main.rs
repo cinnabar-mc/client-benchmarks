@@ -31,8 +31,12 @@ enum Command {
     },
     /// Print the visit order and optionally create a private recording directory.
     Plan {
-        #[arg(long,default_value="cinnabar,perlin,retail",value_delimiter=',',value_parser=parse::<Client>)]
+        /// Two or three of cinnabar, perlin and retail, in visit order.
+        #[arg(long,default_value="cinnabar,perlin",value_delimiter=',',value_parser=parse::<Client>)]
         clients: Vec<Client>,
+        /// Add Retail Bedrock to the clients. It must be installed on this machine.
+        #[arg(long)]
+        with_retail: bool,
         #[arg(long,value_delimiter=',',value_parser=parse::<Scene>)]
         scenes: Vec<Scene>,
         #[arg(long,default_value="competitive-1080p-v1",value_parser=parse::<Profile>)]
@@ -130,12 +134,16 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Doctor { probe } => doctor(probe)?,
         Command::Plan {
-            clients,
+            mut clients,
+            with_retail,
             scenes,
             profile,
             collector,
             out,
         } => {
+            if with_retail && !clients.contains(&Client::Retail) {
+                clients.push(Client::Retail);
+            }
             let collector = collector.map_or_else(native, Ok)?;
             let scenes = if scenes.is_empty() {
                 SUITE.scenes.clone()
