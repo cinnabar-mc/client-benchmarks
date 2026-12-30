@@ -253,8 +253,9 @@ fn film(
         std::thread::sleep(length.saturating_sub(began.elapsed()));
     } else {
         join(&mut mcp, &mut server, scene)?;
-        stage::settle(&mut server, &visit, scene, |_| {
-            std::thread::sleep(Duration::from_secs(2));
+        let timing = stage::Timing::of(scene);
+        stage::settle(&mut server, &visit, &timing, |_, pause| {
+            std::thread::sleep(pause);
             Ok(())
         })?;
         server.run(&visit.warmup)?;

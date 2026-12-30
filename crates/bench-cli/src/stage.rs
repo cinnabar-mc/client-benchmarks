@@ -164,9 +164,27 @@ pub fn begin(root: &Path, slot: Slot) -> Result<bool> {
     }
 }
 
-/// Seconds for a client to load the world before the warmup. Wider views load longer.
-fn settle_seconds(scene: Scene) -> u16 {
-    15 + scene.rail().render_distance / 2
+/// How long each part of a visit takes.
+pub struct Timing {
+    /// For the client to load the world before the warmup. Wider views load longer.
+    settle: Duration,
+    /// Between two repetitions of the pose.
+    pause: Duration,
+    warmup: Duration,
+    /// With a moment for the collector to start and stop.
+    window: Duration,
+}
+
+impl Timing {
+    pub fn of(scene: Scene) -> Self {
+        let seconds = |n: u16| Duration::from_secs(n.into());
+        Self {
+            settle: seconds(15 + scene.rail().render_distance / 2),
+            pause: seconds(2),
+            warmup: seconds(SUITE.warmup_seconds),
+            window: seconds(SUITE.window_seconds + 10),
+        }
+    }
 }
 
 /// A server with a freshly restored world and the functions of one visit.
@@ -222,106 +240,116 @@ fn hold(server: &mut Server, stage: &mut Stage<'_>, time: Duration) -> Result<()
 }
 
 /// Repeat the pose until the client has loaded, because it can ignore one while loading.
-/// `rest` lets two seconds pass.
+/// `rest` lets the given time pass.
 pub fn settle(
     server: &mut Server,
     visit: &Visit,
-    scene: Scene,
-    mut rest: impl FnMut(&mut Server) -> Result<()>,
+    timing: &Timing,
+    mut rest: impl FnMut(&mut Server, Duration) -> Result<()>,
 ) -> Result<()> {
-    let time = Duration::from_secs(settle_seconds(scene).into());
     let start = Instant::now();
-    while start.elapsed() < time {
+    while start.elapsed() < timing.settle {
         server.run(&visit.pose)?;
-        rest(server)?;
+        rest(server, timing.pause)?;
     }
     server.run(&visit.pose)
 }
 
 pub fn serve(root: &Path, number: u16, worlds: &Path, inputs: &Inputs) -> Result<()> {
     let slot = find_slot(root, number)?;
-    let (scene, rail) = (slot.scene, slot.scene.rail());
-    let visit = Visit::of(scene, slot.speed_bps, SUITE.window_seconds);
+    let visit = Visit::of(slot.scene, slot.speed_bps, SUITE.window_seconds);
     let folder = root.join("server");
     let log = folder.join("server.log");
-    let mut server = open(&folder, worlds, scene, &visit, inputs, &log)?;
-    let stage = &mut Stage::new(root, number)?;
-    println!(
-        "{} · join {} with {}",
-        slot.id(),
-        SUITE.endpoint,
-        slot.client.name()
-    );
+    let mut server = open(&folder, worlds, slot.scene, &visit, inputs, &log)?;
+    let mut stage = Stage::new(root, number)?;
+    play(
+        &mut server,
+        &mut stage,
+        slot,
+        &visit,
+        &Timing::of(slot.scene),
+    )?;
+    println!("Stopping the server.");
+    server.stop()
+}
+
+/// Run one visit from the first connection to the end of its window.
+fn play(
+    server: &mut Server,
+    stage: &mut Stage<'_>,
+    slot: Slot,
+    visit: &Visit,
+    timing: &Timing,
+) -> Result<()> {
+    let rail = slot.scene.rail();
+    let (id, client) = (slot.id(), slot.client.name());
+    println!("{id} · join {} with {client}", SUITE.endpoint);
     if let Some(task) = &rail.operator {
         println!("Operator · {task}");
     }
     if rail.join {
-        if scene == Scene::WarmJoin {
-            println!("Join once to fill the session caches, then leave.");
-            wait_for(&mut server, stage, Event::Joined)?;
-            wait_for(&mut server, stage, Event::Left)?;
-        }
-        println!("Ready. Start `capture`, then connect.");
-        stage.enter(Phase::Ready)?;
-        let start = loop {
-            match server.event(POLL)? {
-                Some(Event::Connected) => {
-                    ensure!(
-                        stage.requested(),
-                        "the client connected before `capture` started. Serve the visit again"
-                    );
-                    break Instant::now();
-                }
-                _ if stage.requested() && stage.phase == Phase::Ready => {
-                    println!("Connect now.");
-                    stage.enter(Phase::Connect)?;
-                }
-                _ => stage.beat()?,
-            }
-        };
-        stage.enter(Phase::Running)?;
-        wait_for(&mut server, stage, Event::Joined)?;
-        // Packets say nothing about the first visible frame, so this is no `join_ms`.
-        println!(
-            "The server spawned the player after {} ms. Measure join_ms on screen.",
-            start.elapsed().as_millis()
-        );
+        connect(server, stage, slot.scene)?;
     } else {
-        wait_for(&mut server, stage, Event::Joined)?;
-        println!("Joined. Loading for {} s.", settle_seconds(scene));
-        settle(&mut server, &visit, scene, |server| {
-            hold(server, stage, Duration::from_secs(2))
+        wait_for(server, stage, Event::Joined)?;
+        println!("Joined. Loading for {} s.", timing.settle.as_secs());
+        settle(server, visit, timing, |server, pause| {
+            hold(server, stage, pause)
         })?;
         server.run(&visit.warmup)?;
         stage.enter(Phase::Warmup)?;
-        println!(
-            "Warming up for {} s. Keep the client focused.",
-            SUITE.warmup_seconds
-        );
-        hold(
-            &mut server,
-            stage,
-            Duration::from_secs(SUITE.warmup_seconds.into()),
-        )?;
+        let seconds = timing.warmup.as_secs();
+        println!("Warming up for {seconds} s. Keep the client focused.");
+        hold(server, stage, timing.warmup)?;
         stage.enter(Phase::Ready)?;
-        println!("Ready. Start `capture` for visit {number}.");
+        println!("Ready. Start `capture` for visit {}.", slot.number);
         while !stage.requested() {
-            hold(&mut server, stage, POLL)?;
+            hold(server, stage, POLL)?;
         }
         server.run(&visit.start)?;
         stage.enter(Phase::Running)?;
         println!("Running.");
     }
-    // The collector needs a moment to start and stop.
-    let window = Duration::from_secs(u64::from(SUITE.window_seconds) + 10);
     let start = Instant::now();
     let mut left = false;
-    while start.elapsed() < window && !left {
+    while start.elapsed() < timing.window && !left {
         left = server.event(POLL)? == Some(Event::Left);
         stage.beat()?;
     }
-    println!("Stopping the server.");
-    server.stop()
+    Ok(())
+}
+
+/// Let `capture` start first, then the client connect.
+fn connect(server: &mut Server, stage: &mut Stage<'_>, scene: Scene) -> Result<()> {
+    if scene == Scene::WarmJoin {
+        println!("Join once to fill the session caches, then leave.");
+        wait_for(server, stage, Event::Joined)?;
+        wait_for(server, stage, Event::Left)?;
+    }
+    println!("Ready. Start `capture`, then connect.");
+    stage.enter(Phase::Ready)?;
+    loop {
+        match server.event(POLL)? {
+            Some(Event::Connected) => break,
+            _ if stage.requested() && stage.phase == Phase::Ready => {
+                println!("Connect now.");
+                stage.enter(Phase::Connect)?;
+            }
+            _ => stage.beat()?,
+        }
+    }
+    let start = Instant::now();
+    ensure!(
+        stage.requested(),
+        "the client connected before `capture` started. Serve the visit again"
+    );
+    stage.enter(Phase::Running)?;
+    wait_for(server, stage, Event::Joined)?;
+    // Packets say nothing about the first visible frame, so this is no `join_ms`.
+    println!(
+        "The server spawned the player after {} ms. Measure join_ms on screen.",
+        start.elapsed().as_millis()
+    );
+    Ok(())
 }
 
 #[cfg(test)]

@@ -117,12 +117,21 @@ echo "t INFO unastar::server::runtime: Server ready, entering tick loop"
 mkdir -p worlds/default/db
 echo data > worlds/default/db/000001.ldb
 echo log > worlds/default/db/LOG
+trap 'kill $! 2>/dev/null' EXIT
 tests=0
+if [ -n "$FAKE_CONNECT" ]; then
+  # A client that connects once this file exists.
+  (while [ ! -e "$FAKE_CONNECT" ]; do sleep 0.02; done
+   echo "t INFO unastar::server::runtime: Connection accepted addr=x"
+   echo "t INFO unastar::server::game: Player spawned as ECS entity") &
+fi
 while read -r line; do
   [ -z "$FAKE_LOG" ] || echo "$line" >> "$FAKE_LOG"
   case "$line" in
     stop) exit 0;;
     execute*) ;;
+    join) echo "t INFO unastar::server::game: Player spawned as ECS entity";;
+    leave) echo "t INFO unastar::server::game: Player despawned session_id=1";;
     testforblocks*)
       tests=$((tests + 1))
       if [ $tests -le "${FAKE_LOADING:-0}" ]; then echo "t ERROR console: commands.generic.outOfWorld"
@@ -173,8 +182,14 @@ done
         command
             .current_dir(folder)
             .env("FAKE_LOG", dir.join("commands.txt"))
+            .env("FAKE_CONNECT", dir.join("connect"))
             .env("FAKE_LOADING", loading.to_string());
         Server::spawn(command, &dir.join("server.log")).unwrap()
+    }
+
+    /// Make a player join or leave. The server prints no answer.
+    pub fn player(server: &mut Server, event: &str) {
+        server.send(&[event]).unwrap();
     }
 }
 
