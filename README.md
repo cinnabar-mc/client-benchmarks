@@ -23,7 +23,7 @@ client-benchmarks server examples/server-gen-101.synthetic.json
 client-benchmarks server-run --case mobs --mobs 500 --ticks 60 --out mobs-500
 ```
 
-See the [server runner](crates/bench-server/README.md) for Unastar and BDS prerequisites, parity samples and timing differences.
+See the [server runner](crates/bench-server/README.md) for Unastar and BDS prerequisites, parity samples and timing differences. Generation needs at least two command ticks per tile. At 20 TPS, the 101 square’s 121 tiles cap measured throughput at roughly 850 columns/s.
 
 Open the [fictional Windows RX 570 report](examples/windows-rx570.synthetic.html). Its 36 visits cover full-detail wins, a tie, an LOD comparison and a flight ladder. Expand a Cinnabar visit for stage times. Output paths must be new.
 

@@ -17,13 +17,17 @@ import (
 
 var le = binary.LittleEndian
 
+type worldReader interface {
+	Get([]byte, *opt.ReadOptions) ([]byte, error)
+}
+
 // Overworld keys have no dimension suffix.
 func key(x, z int, tag byte) []byte {
 	return append(le.AppendUint32(le.AppendUint32(nil, uint32(x)), uint32(z)), tag)
 }
 
 // Generation checks all columns live. Only the parity sample and stored stream require persistence.
-func digest(db *leveldb.DB, r request) ([]string, error) {
+func digest(db worldReader, r request) ([]string, error) {
 	var hashes []string
 	for z := -r.Width / 2; z <= r.Width/2; z++ {
 		for x := -r.Width / 2; x <= r.Width/2; x++ {
@@ -44,10 +48,10 @@ func digest(db *leveldb.DB, r request) ([]string, error) {
 			if err != nil || len(terrain) < 512 {
 				return nil, fmt.Errorf("missing height/biome data at %d,%d: %v", cx, cz, err)
 			}
-			if ok, err := db.Has(append(key(cx, cz, 0x2f), 0xfc), nil); err != nil || !ok {
-				return nil, fmt.Errorf("missing bottom subchunk at %d,%d", cx, cz)
-			}
 			if r.Samples == 0 {
+				if _, err := db.Get(append(key(cx, cz, 0x2f), 0xfc), nil); err != nil {
+					return nil, fmt.Errorf("missing bottom subchunk at %d,%d: %w", cx, cz, err)
+				}
 				continue
 			}
 			hash, err := columnHash(db, cx, cz, terrain)
@@ -61,7 +65,7 @@ func digest(db *leveldb.DB, r request) ([]string, error) {
 }
 
 // The height map, palette ordering, unused entries and index padding are storage details.
-func columnHash(db *leveldb.DB, x, z int, terrain []byte) (string, error) {
+func columnHash(db worldReader, x, z int, terrain []byte) (string, error) {
 	h := sha256.New()
 	biomes := bytes.NewBuffer(terrain[512:])
 	var last [32]byte
@@ -266,7 +270,7 @@ func layer(data []byte) ([]string, error) {
 }
 
 // Count holes and leftovers only in the original charge and its one-block dirt shell.
-func blast(db *leveldb.DB, r request) (map[string]int, error) {
+func blast(db worldReader, r request) (map[string]int, error) {
 	changed := map[[2]int]bool{}
 	cache := map[[3]int][]string{}
 	lost, left := 0, 0
@@ -305,18 +309,17 @@ func blast(db *leveldb.DB, r request) (map[string]int, error) {
 
 // Inspection never writes to the stopped server's database.
 func inspect(r request) error {
-	db, err := leveldb.OpenFile(r.Database, &opt.Options{ReadOnly: true, ErrorIfMissing: true})
+	db, err := openWorld(r.Database)
 	if err != nil {
 		return err
 	}
-	defer db.Close()
 	var out any
 	if r.Width > 0 {
 		out, err = digest(db, r)
 	} else {
 		out, err = blast(db, r)
 	}
-	if err != nil {
+	if err := errors.Join(err, db.Close()); err != nil {
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(out)

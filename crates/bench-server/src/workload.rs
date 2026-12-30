@@ -6,7 +6,11 @@ use anyhow::{Result, bail, ensure};
 use bench_schema::{SERVER_SUITE, ServerCase};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{path::Path, sync::mpsc::TryRecvError, time::Instant};
+use std::{
+    path::Path,
+    sync::mpsc::RecvTimeoutError,
+    time::{Duration, Instant},
+};
 
 /// All generation counts must describe odd squares centered on the origin.
 pub fn width(case: ServerCase) -> i32 {
@@ -269,14 +273,14 @@ pub fn stream(
     let mut clients = probe.clients(json!({"port":port,"targets":targets}), server.deadline)?;
     let receive = |server: &mut Server| -> Result<(Instant, String)> {
         loop {
-            match clients.lines.try_recv() {
+            match clients.lines.recv_timeout(Duration::from_millis(1)) {
                 Ok(receipt) => return Ok(receipt),
-                Err(TryRecvError::Empty) => {
-                    if let Some(line) = server.poll()? {
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(line) = server.poll_for(Duration::ZERO)? {
                         ensure!(!failed(&line), "streaming failed: {line}");
                     }
                 }
-                Err(TryRecvError::Disconnected) => bail!("headless client disconnected"),
+                Err(RecvTimeoutError::Disconnected) => bail!("headless client disconnected"),
             }
         }
     };
@@ -285,7 +289,7 @@ pub fn stream(
         let mut quiet = 0;
         while quiet < 5 {
             server.advance(1)?;
-            let tick = server.ticks.last().unwrap();
+            let tick = server.latest();
             quiet = if tick.chunks_sent == 0 && usize::from(tick.players_online) == targets.len() {
                 quiet + 1
             } else {

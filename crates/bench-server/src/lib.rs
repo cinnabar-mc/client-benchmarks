@@ -244,12 +244,16 @@ fn report(
     let metrics = result.reduce().map_err(anyhow::Error::msg)?;
     let cleared = run.blast.as_ref().is_none_or(|b| b.leftover_tnt == 0);
     let complete = cleared && result.comparable != Some(false);
+    let parity_context = (result.implementation == Unastar && result.parity.is_some()).then_some(
+        "Two fresh BDS 1.26.70.3 worlds previously matched on 39.25% of columns. Measure local BDS self-match before comparing engines.",
+    );
     let details = json!({
         "result":result, "metrics":metrics, "window":run.window,
         "complete":complete, "comparable":result.comparable,
         "generator_mode":result.generator_mode, "tick_source":result.tick_source,
         "reference_revision":reference.map(|r|&r.revision),
         "parity_format":reference.map(|r|&r.format),
+        "bds_self_match_context":parity_context,
         "bds_self_match":reference.filter(|r|result.implementation==Bds && result.revision==r.revision).map(|_|&result.parity),
         "chunks_modified":run.blast.as_ref().map(|b|b.chunks_modified),
         "received_columns":run.delivery.as_ref().map(|d|d.chunks),
@@ -310,7 +314,7 @@ fn report(
 section,pre{{background:#eef4f6;padding:1rem;overflow:auto}} h2{{font-size:1.15rem}}
 code{{overflow-wrap:anywhere}} summary{{cursor:pointer;margin:1.5rem 0}}</style>
 <h1>{kind:?} · {case:?}</h1><code>{revision}</code>
-<h2>{status}</h2><p>{summary}</p><p>{warnings}</p>
+<h2>{status}</h2><p>{summary}</p><p>{context}</p><p>{warnings}</p>
 <section><b>{wall} ms</b> wall · {cpu} CPU · {rss:.1} MiB peak sampled RSS
 <h2>{source}</h2>{timing}</section>
 <details><summary>Measurements and reduced rates</summary><pre>{escaped}</pre></details></html>"#,
@@ -324,6 +328,7 @@ code{{overflow-wrap:anywhere}} summary{{cursor:pointer;margin:1.5rem 0}}</style>
             format!("{} ms", w.cpu_ms)
         },
         rss = w.peak_rss_bytes as f64 / 1048576.,
+        context = parity_context.unwrap_or_default(),
         warnings = w.terrain_warnings.join(" "),
         source = match w.tick_source {
             TickSource::BdsPacedInterval => "BDS paced tick intervals (includes idle time)",

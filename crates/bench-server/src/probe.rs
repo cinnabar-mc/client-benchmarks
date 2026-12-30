@@ -19,6 +19,7 @@ impl Probe {
             ("go.mod", include_str!("../probe/go.mod")),
             ("go.sum", include_str!("../probe/go.sum")),
             ("main.go", include_str!("../probe/main.go")),
+            ("journal.go", include_str!("../probe/journal.go")),
             ("world.go", include_str!("../probe/world.go")),
         ] {
             fs::write(dir.join(file), body)?;

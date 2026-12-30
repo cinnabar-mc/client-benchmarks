@@ -306,7 +306,7 @@ pub struct Server {
     pub process: Process,
     pub revision: String,
     pub native: bool,
-    pub ticks: Vec<Tick>,
+    ticks: Vec<(Instant, Tick)>,
     generator_mode: GeneratorMode,
     terrain_warnings: Vec<&'static str>,
     log: Option<Log>,
@@ -352,21 +352,20 @@ pub struct Start {
 }
 
 impl Server {
-    /// Require live tick telemetry before issuing any workload commands.
-    pub fn launch(install: &Install, dir: &Path, deadline: Instant) -> Result<Self> {
-        let mut server = Self {
-            process: Process::start(&mut install.command(dir), deadline)?,
-            revision: install.revision.clone().unwrap_or_default(),
-            native: install.kind == ServerImplementation::Unastar,
+    fn new(process: Process, revision: String, native: bool) -> Self {
+        Self {
+            deadline: process.deadline,
+            process,
+            revision,
+            native,
             ticks: vec![],
             terrain_warnings: vec![],
-            generator_mode: if install.kind == ServerImplementation::Unastar {
+            generator_mode: if native {
                 GeneratorMode::UnastarBedrock
             } else {
                 GeneratorMode::Bds
             },
             log: None,
-            deadline,
             system: System::new(),
             peak: 0,
             sampled: Instant::now(),
@@ -375,7 +374,16 @@ impl Server {
             stored: false,
             last_tick: None,
             previous: None,
-        };
+        }
+    }
+
+    /// Require live tick telemetry before issuing any workload commands.
+    pub fn launch(install: &Install, dir: &Path, deadline: Instant) -> Result<Self> {
+        let mut server = Self::new(
+            Process::start(&mut install.command(dir), deadline)?,
+            install.revision.clone().unwrap_or_default(),
+            install.kind == ServerImplementation::Unastar,
+        );
         loop {
             let line = server.line_wait()?;
             if !server.native
@@ -447,27 +455,36 @@ impl Server {
             ensure!(t.tick == prev + 1, "gap in server tick log at {}", t.tick);
         }
         self.previous = Some(t.tick);
-        self.ticks.push(t);
+        self.ticks
+            .push((self.last_tick.context("missing tick observation")?, t));
         Ok(())
     }
 
-    /// A bounded receive also samples a server stalled inside one long tick.
+    pub fn latest(&self) -> &Tick {
+        &self.ticks.last().unwrap().1
+    }
+
     pub fn poll(&mut self) -> Result<Option<String>> {
+        self.poll_for(Duration::from_millis(4))
+    }
+
+    /// A bounded receive also samples a server stalled inside one long tick.
+    pub fn poll_for(&mut self, wait: Duration) -> Result<Option<String>> {
         ensure!(
             Instant::now() < self.deadline,
             "server timed out at tick {:?}, last output: {}",
-            self.ticks.last().map(|t| t.tick),
+            self.previous,
             self.last_line
         );
         if self.sampled.elapsed() >= Duration::from_millis(25) {
             self.sample()?;
         }
-        if let Some(t) = self.log.as_mut().map(Log::read).transpose()?.flatten() {
+        if let Some(tick) = self.log.as_mut().map(Log::read).transpose()?.flatten() {
             self.last_tick = Some(Instant::now());
-            self.accept(t)?;
+            self.accept(tick)?;
             return Ok(None);
         }
-        match self.process.lines.recv_timeout(Duration::from_millis(4)) {
+        match self.process.lines.recv_timeout(wait) {
             Ok((received, line)) => {
                 if std::env::var_os("CB_SERVER_LOG").is_some() {
                     eprintln!("{line}");
@@ -594,7 +611,7 @@ impl Server {
     pub fn census(&mut self) -> Result<u64> {
         if self.native {
             self.advance(1)?;
-            return Ok(self.ticks.last().unwrap().entities_total);
+            return Ok(self.latest().entities_total);
         }
         self.actors = None;
         self.commands("scriptevent cbench:census count")?;
@@ -604,25 +621,53 @@ impl Server {
         Ok(self.actors.unwrap())
     }
 
-    /// Exclude all warmup, including the tick that executes the last setup command.
-    pub fn begin(&mut self) -> Result<Start> {
-        self.advance(2)?;
-        self.peak = 0;
-        let cpu = self.sample()?;
-        Ok(Start {
-            time: self.last_tick.context("missing tick boundary")?,
-            cpu,
-            index: self.ticks.len(),
-        })
+    /// A partial line belongs to the backlog even if its newline arrives after the drain.
+    fn drain_native(&mut self) -> Result<bool> {
+        let before = self.previous;
+        while let Some(log) = self.log.as_mut()
+            && (!log.partial.is_empty() || !log.input.fill_buf()?.is_empty())
+        {
+            self.advance(1)?;
+        }
+        Ok(before != self.previous)
     }
 
-    /// Freeze the counters at completion, before collecting any outstanding telemetry.
+    /// Require two fresh warmup ticks. A burst from the async writer resets the boundary.
+    pub fn begin(&mut self) -> Result<Start> {
+        self.drain_native()?;
+        loop {
+            self.advance(1)?;
+            if self.drain_native()? {
+                continue;
+            }
+            self.advance(1)?;
+            self.peak = 0;
+            let cpu = self.sample()?;
+            if !self.drain_native()? {
+                return Ok(Start {
+                    time: self.last_tick.context("missing tick boundary")?,
+                    cpu,
+                    index: self.ticks.len(),
+                });
+            }
+        }
+    }
+
+    /// A client receipt can precede the last tick observed while waiting on the server.
     pub fn capture(&mut self, start: Start, samples: &mut Samples, end: Instant) -> Result<()> {
         samples.record(&start, end, self.sample()?, self.peak)?;
-        if let Some(last) = self.last_tick {
-            samples.tick_span += last.min(end).saturating_duration_since(start.time);
+        let mut last = start.time;
+        for (observed, tick) in self.ticks.drain(start.index..) {
+            if observed <= end {
+                last = observed;
+                samples.ticks.push(tick);
+            } else if samples.ticks.is_empty() && samples.trailing_tick_ms.is_none() {
+                samples.trailing_tick_ms = Some(tick.mspt_ms);
+            }
         }
-        samples.ticks.extend(self.ticks.drain(start.index..));
+        samples.tick_span += last
+            .checked_duration_since(start.time)
+            .context("stale tick")?;
         Ok(())
     }
 
@@ -635,19 +680,18 @@ impl Server {
     ) -> Result<Window> {
         let mut samples = Samples::default();
         self.capture(start, &mut samples, end)?;
-        if samples.ticks.is_empty() && players == 1 {
+        if samples.ticks.is_empty() && players == 1 && samples.trailing_tick_ms.is_none() {
             self.advance(1)?;
-            let tick = self.ticks.last().unwrap();
+            let tick = self.latest();
             ensure!(tick.players_online == players, "player disconnected");
             samples.trailing_tick_ms = Some(tick.mspt_ms);
         }
         if mobs.is_some() && self.native {
-            // A delayed JSONL write can cross the opening boundary of a one-tick run.
-            let processing = samples.ticks.iter().map(|t| t.mspt_ms).sum::<f64>();
-            let minimum =
-                Duration::try_from_secs_f64(processing / 1000.).context("invalid tick span")?;
-            samples.wall = samples.wall.max(minimum);
-            samples.tick_span = samples.tick_span.max(minimum);
+            let processing_ms: f64 = samples.ticks.iter().map(|t| t.mspt_ms).sum();
+            ensure!(
+                processing_ms <= samples.tick_span.as_secs_f64() * 1000.,
+                "delayed tick telemetry exceeds the measured tick span"
+            );
         }
         self.summarize(samples, players, mobs)
     }
@@ -720,6 +764,9 @@ impl Server {
 pub fn failed(s: &str) -> bool {
     s.contains("ERROR console:") || s.contains(" ERROR]")
 }
+
+#[cfg(all(test, unix))]
+mod window_tests;
 
 #[cfg(test)]
 mod tests {
