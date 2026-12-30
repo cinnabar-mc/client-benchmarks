@@ -41,7 +41,7 @@ client-benchmarks serve input --visit 1 --worlds worlds
 
 `serve` restores the world for one visit, waits for the client, sets the pose, warms up and then waits for `capture`, which starts the scene and the collector together. Leave out `--scenes` to prepare the whole suite. Most worlds take seconds. The `fly_*` worlds store terrain for the fastest flight: `fly_96` has 227,929 columns, needs about 900 MB and took 25 minutes on a shared build host.
 
-Two builds of a world hold the same blocks and actors, but their database files differ, and so does the hash that `prepare` prints. To use one world on several machines, copy its folder.
+Two builds of a world hold the same blocks and actors. Only dropped items settle up to half a block apart. The database files still differ, and so does the hash that `prepare` prints. To use one world on several machines, copy its folder.
 
 | Scenes | Automated | Left to the operator |
 | --- | --- | --- |
