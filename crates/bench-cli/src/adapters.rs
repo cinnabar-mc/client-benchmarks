@@ -1,5 +1,6 @@
-use crate::{bundle::Bundle, capture};
+use crate::{bundle::Bundle, capture, stage, unastar};
 use anyhow::{Context, Result, ensure};
+use bench_scenes::{camera_ease, camera_set};
 use bench_schema::*;
 use std::{
     collections::BTreeMap,
@@ -67,7 +68,7 @@ fn capture_file(collector: Collector) -> &'static str {
     }
 }
 
-fn write_json(path: &Path, data: &impl serde::Serialize) -> Result<()> {
+pub fn write_json(path: &Path, data: &impl serde::Serialize) -> Result<()> {
     serde_json::to_writer_pretty(File::create_new(path)?, data)?;
     Ok(())
 }
@@ -85,12 +86,10 @@ pub fn plan(plan: &Plan, out: Option<&Path>) -> Result<()> {
             .context("no scenes")?;
         let server = dir.join("server");
         fs::create_dir(&server)?;
+        // `serve` replaces this with the settings of its visit.
         fs::write(
             server.join("unastar.toml"),
-            format!(
-                "[server]\ntransport = \"{}\"\nbind_address = \"{}\"\nmax_chunk_radius = {max_rd}\nlan_visibility = false\n",
-                SUITE.transport, SUITE.endpoint
-            ),
+            unastar::config(max_rd, None, false),
         )?;
         let hardware = HardwareProfile {
             os: plan.collector.platform(),
@@ -145,10 +144,17 @@ pub fn plan(plan: &Plan, out: Option<&Path>) -> Result<()> {
                 "Target settings {}",
                 serde_json::to_string(&plan.profile.settings(slot.scene))?
             );
+            if let Some(task) = &rail.operator {
+                println!("Operator · {task}");
+            }
+            for limit in &rail.limits {
+                if plan.clients.contains(&limit.client) {
+                    println!("Limit · {} · {}", limit.client.name(), limit.reason);
+                }
+            }
             if rail.join {
                 println!("Record from connect, measure join_ms separately.");
             } else {
-                let [x, y, z] = rail.start;
                 let [ex, ey, mut ez] = rail.end;
                 if let Some(speed) = slot.speed_bps {
                     ez += i32::from(speed) * i32::from(SUITE.window_seconds);
@@ -159,17 +165,18 @@ pub fn plan(plan: &Plan, out: Option<&Path>) -> Result<()> {
                     );
                 }
                 println!(
-                    "Start pose · /camera @s set minecraft:free pos {x} {y} {z} rot {} {}",
-                    rail.pitch, rail.yaw
+                    "Start pose · /{}",
+                    camera_set("@s", rail.start, rail.pitch, rail.yaw)
                 );
                 println!(
                     "Warm up {} s. Start capture and rail together.",
                     SUITE.warmup_seconds
                 );
                 if [ex, ey, ez] != rail.start {
+                    let end = [ex, ey, ez];
                     println!(
-                        "Rail · /camera @s set minecraft:free ease {} linear pos {ex} {ey} {ez} rot {} {}",
-                        SUITE.window_seconds, rail.pitch, rail.yaw
+                        "Rail · /{}",
+                        camera_ease("@s", SUITE.window_seconds, end, rail.pitch, rail.yaw)
                     );
                 }
                 if rail.flight {
@@ -193,9 +200,17 @@ pub fn plan(plan: &Plan, out: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_reader(File::open(path)?)
         .map_err(|_| anyhow::anyhow!("invalid input JSON or unknown field"))
+}
+
+/// Find a planned visit by its number.
+pub fn find_slot(root: &Path, visit: u16) -> Result<Slot> {
+    let plan: Plan = read_json(&root.join("plan.json")).context("plan.json")?;
+    let slots = plan.schedule().map_err(anyhow::Error::msg)?;
+    let slot = slots.into_iter().find(|slot| slot.number == visit);
+    slot.context("unknown visit number")
 }
 
 /// Import once the collector has stopped. Missing captures retain their planned slot.
@@ -469,12 +484,7 @@ fn record_with(
         "capture must run on the planned collector's OS"
     );
     ensure!(pid > 0, "choose the client process ID");
-    let slot = plan
-        .schedule()
-        .map_err(anyhow::Error::msg)?
-        .into_iter()
-        .find(|s| s.number == visit)
-        .context("unknown visit number")?;
+    let slot = find_slot(root, visit)?;
     let dir = root.join(slot.id());
     let output = dir.join(capture_file(host));
     let observations = dir.join("observation.json");
@@ -485,6 +495,9 @@ fn record_with(
         .open(&observations)
         .context("observation.json is not writable")?;
     ensure!(!output.try_exists()?, "visit already has a capture");
+    if !stage::begin(root, slot)? {
+        println!("No server is staging this visit, so start the scene by hand.");
+    }
     let temp = tempfile::tempdir_in(&dir)?;
     let pending = temp.path().join(capture_file(host));
     println!(

@@ -1,8 +1,8 @@
 # Privacy
 
-The CLI has no upload path. Only `doctor --probe` opens a connection, to the pinned loopback listener. Client and server processes manage their own connections.
+The CLI has no upload path. Only `doctor --probe` opens a connection, to the pinned loopback listener. Client and server processes manage their own connections. `serve` runs its server without sign-in, on loopback and for one player.
 
-Keep the plan directory private. Raw CSVs, logs, screenshots, clipboard reports, worlds and server files may contain identifying data. The bundle writer builds new entries from typed values. It never archives a directory or copies raw inputs.
+Keep the plan directory private. Raw CSVs, logs, screenshots, clipboard reports, worlds and server files may contain identifying data. `server.log` contains player names. A prepared world and its `world.json` hold no names or paths. The bundle writer builds new entries from typed values. It never archives a directory or copies raw inputs.
 
 | Retained | Excluded |
 | --- | --- |

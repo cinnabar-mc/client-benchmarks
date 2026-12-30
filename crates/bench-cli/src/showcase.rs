@@ -1,0 +1,301 @@
+//! Films each scene with Cinnabar. Nothing here produces or touches a benchmark result.
+use crate::{
+    adapters::write_json,
+    stage,
+    unastar::{Event, Inputs, Server, existing},
+};
+use anyhow::{Context, Result, bail, ensure};
+use bench_scenes::Visit;
+use bench_schema::{Client, SUITE, Scene};
+use clap::Args;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+#[derive(Args, Debug)]
+pub struct Options {
+    /// A Cinnabar checkout with built assets.
+    #[arg(long, value_name = "DIR")]
+    pub checkout: PathBuf,
+    /// A client built with `--features developer-control`. Defaults to the checkout's release build.
+    #[arg(long, value_name = "PATH")]
+    pub cinnabar: Option<PathBuf>,
+    /// Cinnabar's `cinnabar-mcp`. Defaults to the checkout's release build.
+    #[arg(long, value_name = "PATH")]
+    pub cinnabar_mcp: Option<PathBuf>,
+    /// The length of each video in seconds.
+    #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u16).range(5..=60))]
+    pub seconds: u16,
+    /// The flight speed to show, one of the suite's.
+    #[arg(long, default_value_t = 64)]
+    pub speed: u16,
+    /// The video size, such as 1920x1080.
+    #[arg(long, default_value = "1920x1080", value_parser = size)]
+    pub size: [u16; 2],
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u16).range(1..=120))]
+    pub fps: u16,
+}
+
+fn size(text: &str) -> Result<[u16; 2], String> {
+    let parse = |v: &str| {
+        v.parse()
+            .ok()
+            .filter(|v| (16..=7680).contains(v) && v % 2 == 0)
+    };
+    text.split_once('x')
+        .and_then(|(w, h)| Some([parse(w)?, parse(h)?]))
+        .ok_or_else(|| "expected an even width and height, such as 1920x1080".into())
+}
+
+/// One entry of `showcase.json`, for a page that shows the videos.
+#[derive(Debug, Serialize)]
+struct Clip {
+    scene: Scene,
+    description: &'static str,
+    video: String,
+    client: Client,
+    render_distance: u16,
+    speed_bps: Option<u16>,
+    seconds: u16,
+    size: [u16; 2],
+    fps: u16,
+    /// Always false. A video is no measurement.
+    benchmark: bool,
+}
+
+/// A client for the MCP server's newline-delimited JSON-RPC.
+struct Mcp {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+    id: u64,
+}
+
+impl Mcp {
+    fn start(mut command: Command) -> Result<Self> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("cinnabar-mcp could not start")?;
+        let mut mcp = Self {
+            input: child.stdin.take(),
+            output: BufReader::new(child.stdout.take().context("no MCP output")?),
+            child,
+            id: 0,
+        };
+        let hello = json!({
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "client-benchmarks", "version": env!("CARGO_PKG_VERSION")},
+        });
+        mcp.request("initialize", hello)?;
+        Ok(mcp)
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.id += 1;
+        let request = json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
+        let input = self.input.as_mut().context("no MCP input")?;
+        writeln!(input, "{request}")?;
+        input.flush()?;
+        loop {
+            let mut line = String::new();
+            ensure!(
+                self.output.read_line(&mut line)? > 0,
+                "cinnabar-mcp stopped"
+            );
+            let mut reply: Value = serde_json::from_str(&line).context("invalid MCP reply")?;
+            if reply["id"] != self.id {
+                continue;
+            }
+            if let Some(error) = reply.get("error") {
+                bail!("cinnabar-mcp: {}", error["message"]);
+            }
+            return Ok(reply["result"].take());
+        }
+    }
+
+    /// Call a tool and return its text.
+    fn call(&mut self, tool: &str, arguments: Value) -> Result<String> {
+        let params = json!({"name": tool, "arguments": arguments});
+        let result = self.request("tools/call", params)?;
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        ensure!(result["isError"] != true, "{tool}: {text}");
+        Ok(text.to_owned())
+    }
+}
+
+impl Drop for Mcp {
+    /// Close the input and wait. The MCP server then closes the game, which a kill would orphan.
+    fn drop(&mut self) {
+        self.input = None;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The benchmark profile's look, in the client's own settings.
+fn settings(scene: Scene) -> Value {
+    json!({"values": {
+        "render_distance": scene.rail().render_distance,
+        "field_of_view": 70,
+        "vsync": 0,
+        "msaa": 1,
+        "far_terrain_mode": 0,
+        "hide_hud": u8::from(!scene.timed_hud_visible()),
+        "hide_hand": 1,
+        "view_bobbing": 0,
+    }})
+}
+
+pub fn record(
+    scenes: &[Scene],
+    worlds: &Path,
+    out: &Path,
+    inputs: &Inputs,
+    options: &Options,
+) -> Result<()> {
+    ensure!(
+        SUITE.flight_speeds.contains(&options.speed),
+        "choose one of the suite's flight speeds"
+    );
+    let checkout = existing(&options.checkout).context("--checkout")?;
+    let binary = |given: &Option<PathBuf>, name: &str| {
+        let path = given.clone().unwrap_or_else(|| {
+            let file = checkout.join("target/release").join(name);
+            file.with_extension(env::consts::EXE_EXTENSION)
+        });
+        existing(&path).with_context(|| format!("{name} not found"))
+    };
+    let client = binary(&options.cinnabar, "cinnabar")?;
+    let mcp = binary(&options.cinnabar_mcp, "cinnabar-mcp")?;
+    fs::create_dir(out).context("choose a fresh folder for the videos")?;
+    let out = existing(out)?;
+    let mut clips = vec![];
+    for &scene in scenes {
+        println!("{} · recording {} s", scene.name(), options.seconds);
+        let clip = film(
+            scene,
+            worlds,
+            &out,
+            inputs,
+            options,
+            [&client, &mcp, &checkout],
+        )
+        .with_context(|| format!("{} was not recorded", scene.name()))?;
+        clips.push(clip);
+    }
+    write_json(&out.join("showcase.json"), &clips)?;
+    println!("{} videos. They are no benchmark results.", clips.len());
+    Ok(())
+}
+
+fn film(
+    scene: Scene,
+    worlds: &Path,
+    out: &Path,
+    inputs: &Inputs,
+    options: &Options,
+    [client, mcp, checkout]: [&Path; 3],
+) -> Result<Clip> {
+    let rail = scene.rail();
+    let speed = rail.flight.then_some(options.speed);
+    let visit = Visit::of(scene, speed, options.seconds);
+    let temp = tempfile::tempdir()?;
+    let (home, folder) = (temp.path().join("home"), temp.path().join("server"));
+    fs::create_dir(&home)?;
+    fs::create_dir(&folder)?;
+    write_json(&home.join("settings.json"), &settings(scene))?;
+    let mut server = stage::open(&folder, worlds, scene, &visit, inputs)?;
+    let mut command = Command::new(mcp);
+    command.arg("--repo").arg(checkout).current_dir(checkout);
+    let mut mcp = Mcp::start(command)?;
+    let video = format!("{}.mp4", scene.name());
+    mcp.call(
+        "launch_client",
+        json!({
+            "binary": client, "headless": true, "size": options.size, "args": ["--hide-toasts"],
+            // A separate home keeps accounts, packs and settings of this machine out of the video.
+            "env": {"CINNABAR_USER_ROOT": home},
+        }),
+    )?;
+    let start = json!({
+        "path": out.join(&video), "fps": options.fps, "size": options.size,
+        // The server keeps real time, so the recording has to as well.
+        "fixed_clock": false, "audio": false, "encoder": "auto",
+    });
+    let connect = json!({"address": SUITE.endpoint});
+    let length = Duration::from_secs(options.seconds.into());
+    if rail.join {
+        if scene == Scene::WarmJoin {
+            join(&mut mcp, &mut server, &connect)?;
+        }
+        mcp.call("record_start", start)?;
+        let began = Instant::now();
+        join(&mut mcp, &mut server, &connect)?;
+        std::thread::sleep(length.saturating_sub(began.elapsed()));
+    } else {
+        join(&mut mcp, &mut server, &connect)?;
+        stage::settle(&mut server, &visit, scene, |_| {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(())
+        })?;
+        server.run(&visit.warmup)?;
+        std::thread::sleep(Duration::from_secs(3));
+        mcp.call("record_start", start)?;
+        server.run(&visit.start)?;
+        let began = Instant::now();
+        while began.elapsed() < length {
+            let pause = length.saturating_sub(began.elapsed());
+            if scene == Scene::HudUi {
+                // The specification toggles the inventory every five seconds.
+                std::thread::sleep(pause.min(Duration::from_secs(5)));
+                mcp.call("input", json!({"press": ["key.inventory"]}))?;
+            } else {
+                std::thread::sleep(pause);
+            }
+        }
+    }
+    mcp.call("record_stop", json!({}))?;
+    mcp.call("quit", json!({}))?;
+    server.stop()?;
+    ensure!(out.join(&video).is_file(), "the client wrote no video");
+    Ok(Clip {
+        scene,
+        description: &rail.description,
+        video,
+        client: Client::Cinnabar,
+        render_distance: rail.render_distance,
+        speed_bps: speed,
+        seconds: options.seconds,
+        size: options.size,
+        fps: options.fps,
+        benchmark: false,
+    })
+}
+
+/// Connect and wait until both sides agree that the player is in the world.
+fn join(mcp: &mut Mcp, server: &mut Server, connect: &Value) -> Result<()> {
+    mcp.call("connect", connect.clone())?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while server.event(Duration::from_millis(100))? != Some(Event::Joined) {
+        ensure!(Instant::now() < deadline, "the client did not join");
+    }
+    let world = json!({"condition": "in_world", "timeout_ms": 120_000});
+    mcp.call("wait_for", world)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "showcase_tests.rs"]
+mod tests;

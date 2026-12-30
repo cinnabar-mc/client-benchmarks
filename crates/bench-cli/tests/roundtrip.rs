@@ -397,3 +397,116 @@ fn excess_archive_entries_are_rejected_before_the_manifest() {
             .contains("too many bundle members")
     );
 }
+
+#[test]
+fn plans_name_confirmed_limits_and_what_the_operator_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = |clients: &str, scenes: &str| {
+        let args = [
+            "plan",
+            "--collector",
+            "presentmon",
+            "--clients",
+            clients,
+            "--scenes",
+            scenes,
+        ];
+        ok(dir.path(), &args)
+    };
+    let text = plan("cinnabar,perlin", "armor_200,hud_ui");
+    assert!(
+        text.contains("Limit · Cinnabar · Draws at most 128 name tags"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Operator · Press the inventory key every five seconds"),
+        "{text}"
+    );
+    // Another client's limit says nothing about these two.
+    assert!(!plan("perlin,retail", "armor_200").contains("Limit ·"));
+}
+
+#[test]
+fn stages_and_recordings_check_their_inputs_before_starting_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("server"), "").unwrap();
+    fs::create_dir(root.join("data")).unwrap();
+    let runtime = [
+        "--unastar",
+        "./server",
+        "--game-data",
+        "data",
+        "--java-jar",
+        "server",
+    ];
+    let fail = |args: &[&str], expected: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_client-benchmarks"))
+            .args(args)
+            .current_dir(root)
+            .env_remove("UNASTAR_DATA_DIR")
+            .env_remove("UNASTAR_JAVA_SERVER_JAR")
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains(expected),
+            "{args:?}: {error}"
+        );
+    };
+    fail(
+        &["prepare", "--worlds", "worlds", "--unastar", "missing"],
+        "supply --unastar",
+    );
+    fail(
+        &["prepare", "--worlds", "worlds", "--unastar", "./server"],
+        "UNASTAR_DATA_DIR",
+    );
+    fail(
+        &["prepare", "--worlds", "worlds", "--scenes", "vista_13"],
+        "vista_13",
+    );
+    ok(
+        root,
+        &[
+            "plan",
+            "--collector",
+            "presentmon",
+            "--scenes",
+            "overdraw",
+            "--out",
+            "input",
+        ],
+    );
+    let serve = ["serve", "input", "--worlds", "worlds", "--visit"];
+    fail(
+        &[&serve[..], &["9"], &runtime].concat(),
+        "unknown visit number",
+    );
+    fail(
+        &[&serve[..], &["1"], &runtime].concat(),
+        "prepare --scenes overdraw",
+    );
+    let record = [
+        "record",
+        "--worlds",
+        "worlds",
+        "--out",
+        "videos",
+        "--checkout",
+    ];
+    fail(&[&record[..], &["none"], &runtime].concat(), "--checkout");
+    fail(
+        &[&record[..], &["data"], &runtime].concat(),
+        "cinnabar not found",
+    );
+    fail(
+        &[&record[..], &["data", "--speed", "33"], &runtime].concat(),
+        "flight speeds",
+    );
+    fail(
+        &[&record[..], &["data", "--seconds", "90"], &runtime].concat(),
+        "5..=60",
+    );
+    assert!(!root.join("videos").exists());
+}

@@ -6,3 +6,5 @@
 *.cbench.zip
 **/performance.txt
 /input/
+/worlds/
+/videos/

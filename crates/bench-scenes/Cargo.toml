@@ -1,0 +1,13 @@
+[package]
+name = "bench-scenes"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bench-schema = { path = "../bench-schema" }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

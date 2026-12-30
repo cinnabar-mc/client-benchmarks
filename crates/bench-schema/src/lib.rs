@@ -264,6 +264,20 @@ pub struct Rail {
     pub items: u16,
     #[serde(default)]
     pub particles: u16,
+    /// What a person still does during a visit, because the server cannot.
+    #[serde(default)]
+    pub operator: Option<String>,
+    /// Confirmed reasons why a client cannot meet this specification.
+    #[serde(default)]
+    pub limits: Vec<ClientLimit>,
+}
+
+/// A visit with a limit still runs, and the parity gate decides its outcome.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientLimit {
+    pub client: Client,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
