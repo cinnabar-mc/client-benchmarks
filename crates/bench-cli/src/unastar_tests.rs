@@ -82,6 +82,7 @@ fn every_visit_gets_an_offline_loopback_config_with_its_own_spawn() {
         let visit = Visit::of(scene, rail.flight.then_some(32), 60);
         let text = config(
             rail.render_distance,
+            NO_AUTOSAVE,
             Some((visit.anchor, visit.gamemode)),
             visit.needs_pack,
         );
@@ -94,6 +95,7 @@ fn every_visit_gets_an_offline_loopback_config_with_its_own_spawn() {
             server["max_chunk_radius"].as_integer(),
             Some(rail.render_distance.into())
         );
+        assert_eq!(toml["autosave"]["interval_seconds"].as_integer(), Some(0));
         let rule = &toml["spawn_rules"][0];
         assert_eq!(rule["previous_position"].as_bool(), Some(false));
         let eye = rule["location"]["y"].as_float().unwrap();

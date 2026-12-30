@@ -76,8 +76,16 @@ pub fn existing(path: &Path) -> Result<PathBuf> {
     Ok(std::path::absolute(path)?)
 }
 
+/// A save during a visit would disturb it, and every visit restores the world anyway.
+pub const NO_AUTOSAVE: u16 = 0;
+
 /// The complete server configuration. It is offline and takes players from this machine only.
-pub fn config(radius: u16, spawn: Option<(Pose, &str)>, needs_pack: bool) -> String {
+pub fn config(
+    radius: u16,
+    autosave_seconds: u16,
+    spawn: Option<(Pose, &str)>,
+    needs_pack: bool,
+) -> String {
     let mut text = format!(
         "[server]\ntransport = \"{}\"\nbind_address = \"{}\"\n\
          # Perlin moves to the IPv6 loopback address after joining, which this server ignores.\n\
@@ -89,6 +97,7 @@ pub fn config(radius: u16, spawn: Option<(Pose, &str)>, needs_pack: bool) -> Str
     if let Some((_, gamemode)) = spawn {
         text += &format!("default_gamemode = \"{gamemode}\"\nforce_gamemode = true\n");
     }
+    text += &format!("\n[autosave]\ninterval_seconds = {autosave_seconds}\n");
     text += &format!("\n[world.generator]\nkind = \"bedrock\"\nseed = {SEED}\n");
     if let Some((pose, _)) = spawn {
         let ([x, y, z], pitch, yaw) = (pose.at, pose.pitch, pose.yaw);

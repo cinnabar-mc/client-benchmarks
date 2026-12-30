@@ -1,7 +1,7 @@
 //! Runs the server side of one visit and starts the scene together with the collector.
 use crate::{
     adapters::{find_slot, read_json},
-    unastar::{Event, Inputs, Server, config, write_files},
+    unastar::{Event, Inputs, NO_AUTOSAVE, Server, config, write_files},
     worlds::Snapshot,
 };
 use anyhow::{Result, bail, ensure};
@@ -191,6 +191,7 @@ pub fn open(
     write_files(&server.join("worlds/default"), &functions)?;
     let text = config(
         scene.rail().render_distance,
+        NO_AUTOSAVE,
         Some((visit.anchor, visit.gamemode)),
         visit.needs_pack,
     );

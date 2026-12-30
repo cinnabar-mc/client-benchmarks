@@ -68,9 +68,14 @@ fn digest(value: &impl Serialize) -> Result<String> {
     sha256(&*serde_json::to_vec(value)?)
 }
 
+/// Chunks with containers stay in memory until the next autosave, so save often while building.
+fn build_config() -> String {
+    config(12, 1, None, false)
+}
+
 fn recipe(world: &World) -> Result<String> {
     // `Debug` prints every field, so any change to a recipe changes the digest.
-    sha256(format!("{FREEZE:?}{world:?}{}", config(12, None, false)).as_bytes())
+    sha256(format!("{FREEZE:?}{world:?}{}", build_config()).as_bytes())
 }
 
 /// Copy a world without LevelDB's log and lock.
@@ -180,7 +185,7 @@ pub fn prepare(scenes: &[Scene], out: &Path, inputs: &Inputs) -> Result<()> {
 /// A server folder with a world in it.
 fn server_dir(parent: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
     let dir = tempfile::tempdir_in(parent)?;
-    fs::write(dir.path().join("unastar.toml"), config(12, None, false))?;
+    fs::write(dir.path().join("unastar.toml"), build_config())?;
     let world = dir.path().join("worlds").join(WORLD);
     fs::create_dir_all(&world)?;
     Ok((dir, world))

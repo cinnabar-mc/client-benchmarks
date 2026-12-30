@@ -89,7 +89,7 @@ pub fn plan(plan: &Plan, out: Option<&Path>) -> Result<()> {
         // `serve` replaces this with the settings of its visit.
         fs::write(
             server.join("unastar.toml"),
-            unastar::config(max_rd, None, false),
+            unastar::config(max_rd, unastar::NO_AUTOSAVE, None, false),
         )?;
         let hardware = HardwareProfile {
             os: plan.collector.platform(),
