@@ -75,7 +75,9 @@ fn a_failed_recording_lets_the_mcp_server_close_its_game() {
 fn a_video_at_another_distance_or_cut_short_is_refused() {
     let capture = |distance, complete| json!({"render_distance": distance, "complete": complete});
     check(&capture(12, true), Scene::Mobs500).unwrap();
-    let error = check(&capture(10, true), Scene::Mobs500).unwrap_err().to_string();
+    let error = check(&capture(10, true), Scene::Mobs500)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("10 chunks instead of 12"), "{error}");
     assert!(check(&capture(12, false), Scene::Mobs500).is_err());
     assert!(check(&json!({}), Scene::Mobs500).is_err());

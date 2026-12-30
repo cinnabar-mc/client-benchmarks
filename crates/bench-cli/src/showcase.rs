@@ -181,22 +181,31 @@ pub fn record(
     let mcp = binary(&options.cinnabar_mcp, "cinnabar-mcp")?;
     fs::create_dir(out).context("choose a fresh folder for the videos")?;
     let out = existing(out)?;
+    // One temporary profile keeps the accounts, packs and settings of this machine out of the
+    // videos, and the client's compiled shaders between them.
+    let home = tempfile::tempdir()?;
+    fs::create_dir(home.path().join("config"))?;
     let mut clips = vec![];
+    let mut failed = vec![];
     for &scene in scenes {
         println!("{} · recording {} s", scene.name(), options.seconds);
-        let clip = film(
-            scene,
-            worlds,
-            &out,
-            inputs,
-            options,
-            [&client, &mcp, &checkout],
-        )
-        .with_context(|| format!("{0} was not recorded. Read {0}.server.log", scene.name()))?;
-        clips.push(clip);
+        let tools = [&client, &mcp, &checkout, home.path()];
+        // One failure must not cost the other videos.
+        match film(scene, worlds, &out, inputs, options, tools) {
+            Ok(clip) => clips.push(clip),
+            Err(error) => {
+                eprintln!("{} failed: {error:#}", scene.name());
+                failed.push(scene.name());
+            }
+        }
     }
     write_json(&out.join("showcase.json"), &clips)?;
     println!("{} videos. They are no benchmark results.", clips.len());
+    ensure!(
+        failed.is_empty(),
+        "not recorded: {}. Read their server.log files",
+        failed.join(", ")
+    );
     Ok(())
 }
 
@@ -206,19 +215,17 @@ fn film(
     out: &Path,
     inputs: &Inputs,
     options: &Options,
-    [client, mcp, checkout]: [&Path; 3],
+    [client, mcp, checkout, home]: [&Path; 4],
 ) -> Result<Clip> {
     let rail = scene.rail();
     let speed = rail.flight.then_some(options.speed);
     let visit = Visit::of(scene, speed, options.seconds);
-    let temp = tempfile::tempdir()?;
-    let (home, folder) = (temp.path().join("home"), temp.path().join("server"));
-    fs::create_dir_all(home.join("config"))?;
-    fs::create_dir(&folder)?;
-    write_json(&home.join("config/settings.json"), &settings(scene))?;
+    let folder = tempfile::tempdir()?;
+    let choices = serde_json::to_vec(&settings(scene))?;
+    fs::write(home.join("config/settings.json"), choices)?;
     // Outside the temporary folder, so that it outlives a failed recording.
     let log = out.join(format!("{}.server.log", scene.name()));
-    let mut server = stage::open(&folder, worlds, scene, &visit, inputs, &log)?;
+    let mut server = stage::open(folder.path(), worlds, scene, &visit, inputs, &log)?;
     let mut command = Command::new(mcp);
     command.arg("--repo").arg(checkout).current_dir(checkout);
     let mut mcp = Mcp::start(command)?;
@@ -227,7 +234,6 @@ fn film(
         "launch_client",
         json!({
             "binary": client, "headless": true, "size": options.size, "args": ["--hide-toasts"],
-            // A separate home keeps accounts, packs and settings of this machine out of the video.
             "env": {"CINNABAR_USER_ROOT": home},
         }),
     )?;
@@ -236,18 +242,17 @@ fn film(
         // The server keeps real time, so the recording has to as well.
         "fixed_clock": false, "audio": false, "encoder": "auto",
     });
-    let connect = json!({"address": SUITE.endpoint});
     let length = Duration::from_secs(options.seconds.into());
     if rail.join {
         if scene == Scene::WarmJoin {
-            join(&mut mcp, &mut server, &connect, scene)?;
+            join(&mut mcp, &mut server, scene)?;
         }
         mcp.call("record_start", start)?;
         let began = Instant::now();
-        join(&mut mcp, &mut server, &connect, scene)?;
+        join(&mut mcp, &mut server, scene)?;
         std::thread::sleep(length.saturating_sub(began.elapsed()));
     } else {
-        join(&mut mcp, &mut server, &connect, scene)?;
+        join(&mut mcp, &mut server, scene)?;
         stage::settle(&mut server, &visit, scene, |_| {
             std::thread::sleep(Duration::from_secs(2));
             Ok(())
@@ -300,10 +305,24 @@ fn check(capture: &Value, scene: Scene) -> Result<()> {
     Ok(())
 }
 
-/// Connect and wait until both sides agree that the player is in the world.
-fn join(mcp: &mut Mcp, server: &mut Server, connect: &Value, scene: Scene) -> Result<()> {
-    mcp.call("connect", connect.clone())?;
-    let deadline = Instant::now() + Duration::from_secs(120);
+/// Connect and wait until the client shows the loaded world.
+fn join(mcp: &mut Mcp, server: &mut Server, scene: Scene) -> Result<()> {
+    // The server drops a client that loads for over a minute, as one can while it compiles its
+    // shaders for the first time. They are ready for the second try.
+    const TRIES: u32 = 2;
+    for _ in 0..TRIES {
+        mcp.call("connect", json!({"address": SUITE.endpoint}))?;
+        if load(mcp, server, scene)? {
+            return Ok(());
+        }
+    }
+    bail!("the client left while it was loading")
+}
+
+/// Return whether the world loaded. The alternative is that the client left.
+fn load(mcp: &mut Mcp, server: &mut Server, scene: Scene) -> Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    // A connection that replaces another also ends that one, so ignore departures until here.
     while server.event(Duration::from_millis(100))? != Some(Event::Joined) {
         ensure!(Instant::now() < deadline, "the client did not join");
     }
@@ -311,14 +330,21 @@ fn join(mcp: &mut Mcp, server: &mut Server, connect: &Value, scene: Scene) -> Re
     let radius = (scene.rail().render_distance * 2 / 3).min(64);
     // The loading screen stays for a while after the server has spawned the player.
     for condition in [
-        json!("in_world"),
         json!({"chunks_loaded": {"radius": radius}}),
         json!({"screen": {"name": "Hud"}}),
     ] {
-        let wait = json!({"condition": condition, "timeout_ms": 180_000});
-        mcp.call("wait_for", wait)?;
+        let wait = json!({"condition": condition, "timeout_ms": 2_000});
+        while let Err(error) = mcp.call("wait_for", wait.clone()) {
+            if server.event(Duration::ZERO)? == Some(Event::Left) {
+                return Ok(false);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "the client did not load: {error}"
+            );
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
