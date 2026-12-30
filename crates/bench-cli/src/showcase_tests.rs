@@ -71,14 +71,49 @@ fn a_failed_recording_lets_the_mcp_server_close_its_game() {
     assert!(closed.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_stalled_client_finishes_its_clip_before_the_stop() {
+    let fill = |recordings: &[Value], patience| {
+        let reply = |(i, recording): (usize, &Value)| {
+            let text = json!({"recording": recording}).to_string();
+            json!({"id": i + 2, "result": {"content": [{"type": "text", "text": text}]}})
+                .to_string()
+        };
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", r#"printf '%s\n' "$@"; cat > /dev/null"#, "sh"])
+            .arg(r#"{"id":1,"result":{}}"#)
+            .args(recordings.iter().enumerate().map(reply));
+        fill(&mut Mcp::start(command).unwrap(), 160, patience).map_err(|e| e.to_string())
+    };
+    let [short, whole] = [17, 163].map(|frames| json!({ "frames": frames }));
+    let patient = Duration::from_secs(60);
+    assert_eq!(
+        fill(&[short.clone(), short.clone(), whole], patient),
+        Ok(())
+    );
+    let error = fill(&[short], Duration::ZERO).unwrap_err();
+    assert!(error.contains("17 of 160 frames"), "{error}");
+    let error = fill(&[Value::Null], patient).unwrap_err();
+    assert!(error.contains("stopped recording"), "{error}");
+}
+
 #[test]
 fn a_video_at_another_distance_or_cut_short_is_refused() {
-    let capture = |distance, complete| json!({"render_distance": distance, "complete": complete});
-    check(&capture(12, true), Scene::Mobs500).unwrap();
-    let error = check(&capture(10, true), Scene::Mobs500)
-        .unwrap_err()
-        .to_string();
+    fn capture(distance: u16, frames: u16, complete: bool) -> Value {
+        json!({"render_distance": distance, "frames": frames, "complete": complete})
+    }
+    let check = |capture| check(&capture, Scene::Mobs500, 160).map_err(|e| e.to_string());
+    assert_eq!(check(capture(12, 160, true)), Ok(()));
+    let error = check(capture(10, 160, true)).unwrap_err();
     assert!(error.contains("10 chunks instead of 12"), "{error}");
-    assert!(check(&capture(12, false), Scene::Mobs500).is_err());
-    assert!(check(&json!({}), Scene::Mobs500).is_err());
+    for bad in [
+        capture(12, 17, true),
+        capture(12, 160, false),
+        json!({"render_distance": 12, "complete": true}),
+        json!({}),
+    ] {
+        assert!(check(bad.clone()).is_err(), "{bad}");
+    }
 }

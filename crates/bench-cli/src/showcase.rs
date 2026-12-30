@@ -274,12 +274,14 @@ fn film(
             }
         }
     }
+    let frames = u64::from(options.seconds) * u64::from(options.fps);
+    fill(&mut mcp, frames, Duration::from_secs(120))?;
     mcp.call("record_stop", json!({}))?;
     mcp.call("quit", json!({}))?;
     server.stop()?;
     ensure!(out.join(&video).is_file(), "the client wrote no video");
     let capture = read_json(&out.join(format!("{}.capture.json", scene.name())))?;
-    check(&capture, scene)?;
+    check(&capture, scene, frames)?;
     fs::remove_file(log)?;
     Ok(Clip {
         scene,
@@ -295,14 +297,36 @@ fn film(
     })
 }
 
+/// Wait until the recording holds `frames`. A client that stalls adds the missing ones only when it
+/// draws again, so stopping before that would cut them off.
+fn fill(mcp: &mut Mcp, frames: u64, patience: Duration) -> Result<()> {
+    let deadline = Instant::now() + patience;
+    loop {
+        let state: Value = serde_json::from_str(&mcp.call("state", json!({}))?)?;
+        let recorded = state["recording"]["frames"].as_u64();
+        let recorded = recorded.context("the client stopped recording")?;
+        if recorded >= frames {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "the client recorded {recorded} of {frames} frames"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// The client describes what it filmed. A setting that it ignored must not pass unnoticed.
-fn check(capture: &Value, scene: Scene) -> Result<()> {
+fn check(capture: &Value, scene: Scene, frames: u64) -> Result<()> {
     let (shown, wanted) = (&capture["render_distance"], scene.rail().render_distance);
     ensure!(
         *shown == wanted,
         "the client drew {shown} chunks instead of {wanted}"
     );
-    ensure!(capture["complete"] == true, "the video is incomplete");
+    ensure!(
+        capture["complete"] == true && capture["frames"].as_u64() >= Some(frames),
+        "the video is incomplete"
+    );
     Ok(())
 }
 
