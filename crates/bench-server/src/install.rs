@@ -1,4 +1,4 @@
-use crate::Options;
+use crate::{Options, server::Process};
 use anyhow::{Context, Result, ensure};
 use bench_schema::{SERVER_SUITE, SUITE, ServerImplementation};
 use serde::Deserialize;
@@ -7,6 +7,7 @@ use std::{
     net::{TcpListener, UdpSocket},
     path::{Path, PathBuf},
     process::Command,
+    time::{Duration, Instant},
 };
 
 pub struct Install {
@@ -19,6 +20,7 @@ pub struct Install {
 
 #[derive(Deserialize)]
 struct Release {
+    protocol: u32,
     tag: String,
     commit: String,
     game_version: String,
@@ -28,6 +30,32 @@ struct Release {
 #[derive(Deserialize)]
 struct Asset {
     sha256: String,
+}
+
+const PROTOCOL: u32 = 2259;
+
+fn target() -> String {
+    let platform = match env::consts::OS {
+        "macos" => "apple-darwin",
+        "windows" => "pc-windows-msvc",
+        _ => "unknown-linux-gnu",
+    };
+    format!("{}-{platform}", env::consts::ARCH)
+}
+
+fn check_capabilities(data: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Capabilities {
+        game_version: String,
+        protocol: u32,
+    }
+    let capabilities: Capabilities = serde_json::from_str(data)?;
+    ensure!(
+        capabilities.game_version == SUITE.bedrock_version && capabilities.protocol == PROTOCOL,
+        "Unastar requires Bedrock {} protocol {PROTOCOL}",
+        SUITE.bedrock_version
+    );
+    Ok(())
 }
 
 /// Match the executable's release directory to the installer manifest, never the suite pin.
@@ -48,7 +76,17 @@ fn releases(root: &Path) -> Result<Vec<(PathBuf, String)>> {
             {
                 continue;
             }
-            for asset in release.targets.values() {
+            if release.protocol != PROTOCOL {
+                continue;
+            }
+            let Some(version) = release.tag.strip_prefix("unastar-v").and_then(|v| {
+                v.split('.')
+                    .map(|n| n.parse::<u32>().ok())
+                    .collect::<Option<Vec<_>>>()
+            }) else {
+                continue;
+            };
+            if let Some(asset) = release.targets.get(&target()) {
                 if asset.sha256.len() != 64 || !asset.sha256.bytes().all(|b| b.is_ascii_hexdigit())
                 {
                     continue;
@@ -57,13 +95,20 @@ fn releases(root: &Path) -> Result<Vec<(PathBuf, String)>> {
                     .join(format!("{}-{}", release.tag, asset.sha256))
                     .join(executable("unastar"));
                 if path.is_file() {
-                    found.push((path.canonicalize()?, release.commit.clone()));
+                    found.push((
+                        std::cmp::Reverse(version),
+                        path.canonicalize()?,
+                        release.commit,
+                    ));
                 }
             }
         }
     }
     found.sort();
-    Ok(found)
+    Ok(found
+        .into_iter()
+        .map(|(_, path, sha)| (path, sha))
+        .collect())
 }
 
 /// Include the platform suffix for lookup and the private BDS copy.
@@ -146,7 +191,7 @@ impl Install {
             .map(|(_, sha)| sha);
         if let (Some(sha), Some(given)) = (&known, &options.revision) {
             ensure!(
-                sha == given,
+                sha.eq_ignore_ascii_case(given),
                 "--revision disagrees with the installed Unastar release"
             );
         }
@@ -157,6 +202,12 @@ impl Install {
             revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit()),
             "invalid Unastar commit"
         );
+        let caps = Process::output(
+            Command::new(&binary).arg("--capabilities"),
+            None,
+            Instant::now() + Duration::from_secs(options.timeout.into()),
+        )?;
+        check_capabilities(&caps)?;
         let inputs = root.join("worldgen-data");
         let data = input(
             "UNASTAR_BDS_DIR",
@@ -182,7 +233,7 @@ impl Install {
         Ok(Self {
             kind,
             binary,
-            revision: Some(revision),
+            revision: Some(revision.to_ascii_lowercase()),
             data,
             jar,
         })
@@ -208,9 +259,10 @@ impl Install {
             for file in fs::read_dir(base)? {
                 let file = file?;
                 let path = file.path();
-                if path
-                    .extension()
-                    .is_some_and(|ext| ext == "dll" || ext == "so")
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                if path.is_file()
+                    && (name.ends_with(".dll") || name.ends_with(".so") || name.contains(".so."))
                 {
                     copy(&path, &dir.join(file.file_name()))?;
                 }
@@ -313,6 +365,8 @@ fn bds_config(port: u16) -> String {
     format!(
         "server-ip=127.0.0.1
 server-port={port}
+server-portv6={port}
+max-threads=0
 enable-lan-visibility=false
 online-mode=false
 allow-list=false
@@ -369,14 +423,23 @@ fn tick_pack(dir: &Path) -> Result<()> {
     fs::write(
         pack.join("scripts/main.js"),
         r#"import {system,world} from "@minecraft/server";
-let last = Date.now();
+
 system.runInterval(() => {
-    const now = Date.now();
-    console.warn("CB_TICK " + JSON.stringify([system.currentTick, now-last, world.getAllPlayers().length]));
-    last = now;
+    console.warn("CB_TICK " + JSON.stringify([system.currentTick, world.getAllPlayers().length]));
 }, 1);
 system.afterEvents.scriptEventReceive.subscribe(e => {
-    if (e.id === "cbench:census") console.warn("CB_COWS " + world.getDimension("overworld").getEntities({ type: "minecraft:cow" }).length);
+    if (e.id === "cbench:store") {
+        const dim = world.getDimension("overworld");
+        const [x0,z0,x1,z1] = e.message.split(" ").map(Number);
+        for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) {
+            const block = dim.getBlock({x:x*16, y:319, z:z*16});
+            if (!block.isAir) throw new Error("expected empty column top");
+            block.setType("minecraft:glass");
+            block.setType("minecraft:air");
+        }
+        console.warn("CB_STORED");
+    }
+    if (e.id === "cbench:census") console.warn("CB_ENTITIES " + world.getDimension("overworld").getEntities({ excludeTypes: ["minecraft:player"] }).length);
 });
 "#,
     )?;
@@ -405,6 +468,8 @@ mod tests {
             .collect();
         assert_eq!(settings["server-ip"], "127.0.0.1");
         assert_eq!(settings["server-port"], "20244");
+        assert_eq!(settings["server-portv6"], "20244");
+        assert_eq!(settings["max-threads"], "0");
         assert_eq!(
             settings["level-seed"].parse::<u64>().unwrap(),
             SERVER_SUITE.seed
@@ -419,6 +484,7 @@ mod tests {
         fs::create_dir(base.path().join("worlds")).unwrap();
         fs::write(base.path().join("worlds/stale"), []).unwrap();
         fs::write(base.path().join("allowlist.json"), "old").unwrap();
+        fs::write(base.path().join("libexample.so.1.2"), "library").unwrap();
         let dest = tempfile::tempdir().unwrap();
         let install = Install {
             kind: ServerImplementation::Bds,
@@ -429,6 +495,10 @@ mod tests {
         };
         install.prepare(dest.path(), 20244).unwrap();
         assert!(!dest.path().join("worlds/stale").exists());
+        assert_eq!(
+            fs::read_to_string(dest.path().join("libexample.so.1.2")).unwrap(),
+            "library"
+        );
         assert_eq!(
             fs::read_to_string(dest.path().join("allowlist.json")).unwrap(),
             "[]"
@@ -458,7 +528,7 @@ mod tests {
         let hash = "7".repeat(64);
         let tag = "unastar-v1.26.70.4";
         let manifest = serde_json::json!({"game_version":SUITE.bedrock_version,"tag":tag,
-           "commit":"b".repeat(40),"targets":{"local":{"sha256":hash}}});
+           "commit":"b".repeat(40),"protocol": PROTOCOL, "targets":{(target()):{"sha256":hash}}});
         fs::write(root.path().join("release.json"), manifest.to_string()).unwrap();
         assert!(releases(root.path()).unwrap().is_empty());
         let file = root
@@ -471,5 +541,40 @@ mod tests {
             releases(root.path()).unwrap(),
             vec![(file.canonicalize().unwrap(), "b".repeat(40))]
         );
+    }
+
+    #[test]
+    fn prefer_latest_numeric_version_on_the_current_target() {
+        let root = tempfile::tempdir().unwrap();
+        for (version, host) in [(9, target()), (10, target()), (11, "other-host".into())] {
+            let tag = format!("unastar-v{}.{version}", SUITE.bedrock_version);
+            let hash = "b".repeat(64);
+            let revision = format!("{version:040x}");
+            let manifest = serde_json::json!({"protocol":PROTOCOL,"game_version":SUITE.bedrock_version,
+                "tag":tag,"commit":revision,"targets":{(host):{"sha256":hash}}});
+            fs::write(
+                root.path().join(format!("{tag}.json")),
+                manifest.to_string(),
+            )
+            .unwrap();
+            let dir = root.path().join(format!("{tag}-{hash}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(executable("unastar")), []).unwrap();
+        }
+        let versions = releases(root.path()).unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].1, format!("{:040x}", 10));
+    }
+
+    #[test]
+    fn verify_both_protocol_and_bedrock_release() {
+        for (version, protocol, ok) in [
+            (SUITE.bedrock_version.as_str(), PROTOCOL, true),
+            ("0.0.0", PROTOCOL, false),
+            (&SUITE.bedrock_version, 0, false),
+        ] {
+            let data = serde_json::json!({"game_version":version,"protocol":protocol});
+            assert_eq!(check_capabilities(&data.to_string()).is_ok(), ok);
+        }
     }
 }

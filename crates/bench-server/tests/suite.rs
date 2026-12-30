@@ -48,7 +48,9 @@ fn a_local_mob_run_reopens_as_a_standalone_schema_result() {
         "--mobs",
         "500",
         "--ticks",
-        "20",
+        "1",
+        "--work-dir",
+        tmp.path().to_str().unwrap(),
         "--unastar",
         exe.to_str().unwrap(),
         "--out",
@@ -60,5 +62,86 @@ fn a_local_mob_run_reopens_as_a_standalone_schema_result() {
     assert_eq!(sample.case, ServerCase::Mobs);
     assert_eq!(sample.mobs, Some(500));
     assert!(sample.reduce().is_ok());
+    assert_eq!(
+        sample.tick_source,
+        Some(bench_schema::TickSource::UnastarProcessingMspt)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["window"]["ticks"], 1);
     assert!(dir.join("report.html").is_file());
+    if sample.comparable == Some(false) {
+        assert_eq!(report["complete"], false);
+        assert!(
+            std::fs::read_to_string(dir.join("report.html"))
+                .unwrap()
+                .contains("Non-comparable")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_launch_leaves_output_free_for_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("failed");
+    let server = root.path().join("bedrock_server");
+    std::fs::write(&server, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cli = Cli::parse_from([
+        "runner",
+        "--case",
+        "mobs",
+        "--implementation",
+        "bds",
+        "--bds",
+        server.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert!(bench_server::run(cli.options).is_err());
+    assert!(!out.exists());
+}
+
+#[test]
+fn bds_one_tick_is_a_paced_interval() {
+    let Some(exe) = std::env::var_os("BENCH_TEST_BDS") else {
+        eprintln!("missing fixture BENCH_TEST_BDS");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("one");
+    let cli = Cli::parse_from([
+        "runner",
+        "--case",
+        "mobs",
+        "--mobs",
+        "500",
+        "--ticks",
+        "1",
+        "--implementation",
+        "bds",
+        "--bds",
+        exe.to_str().unwrap(),
+        "--out",
+        dir.to_str().unwrap(),
+        "--timeout",
+        "45",
+    ]);
+    bench_server::run(cli.options).unwrap();
+    let sample: ServerBenchmarkResult =
+        serde_json::from_slice(&std::fs::read(dir.join("result.json")).unwrap()).unwrap();
+    assert_eq!(
+        sample.tick_source,
+        Some(bench_schema::TickSource::BdsPacedInterval)
+    );
+    assert!(sample.reduce().is_ok());
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["window"]["ticks"], 1);
+    assert!(report["window"].get("over_50_ms").is_none());
+    let html = std::fs::read_to_string(dir.join("report.html")).unwrap();
+    assert!(html.contains("BDS paced tick intervals"));
+    assert!(!html.contains("processing ticks over"));
 }

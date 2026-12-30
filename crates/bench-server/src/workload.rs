@@ -1,12 +1,12 @@
 use crate::{
     probe::Probe,
-    server::{Server, Window, failed},
+    server::{Samples, Server, Window, failed},
 };
 use anyhow::{Result, bail, ensure};
 use bench_schema::{SERVER_SUITE, ServerCase};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{path::Path, sync::mpsc::TryRecvError};
+use std::{path::Path, sync::mpsc::TryRecvError, time::Instant};
 
 /// All generation counts must describe odd squares centered on the origin.
 pub fn width(case: ServerCase) -> i32 {
@@ -42,16 +42,15 @@ impl Region {
         })
     }
 
-    /// BDS can discard untouched terrain. Restore the bottom layer before releasing the tile.
-    fn persist(self, server: &mut Server) -> Result<()> {
-        let area = format!(
-            "{} -64 {} {} -64 {}",
-            self.x * 16,
-            self.z * 16,
-            self.end_x * 16 + 15,
-            self.end_z * 16 + 15
-        );
-        server.commands(&format!("fill {area} barrier replace bedrock\nfill {area} bedrock replace barrier\ntickingarea remove cb_area"))?;
+    /// BDS discards unmodified columns. Touch one empty cell per column after timing.
+    fn release(self, server: &mut Server) -> Result<()> {
+        if !server.native {
+            server.store_tile(&format!(
+                "scriptevent cbench:store {} {} {} {}",
+                self.x, self.z, self.end_x, self.end_z
+            ))?;
+        }
+        server.commands("tickingarea remove cb_area")?;
         Ok(())
     }
 
@@ -61,38 +60,33 @@ impl Region {
         let to = format!("{} 0 {}", self.end_x * 16 + 15, self.end_z * 16 + 15);
         server.commands(&format!("tickingarea add {from} {to} cb_area true"))?;
         let check = format!("testforblocks {from} {to} {from} all");
-        loop {
-            let replies = server.batch(&check)?;
-            if replies.iter().any(|s| {
+        while !server.query(
+            &check,
+            |s| {
                 s.contains("commands.compare.success")
                     || s.contains("blocks matched")
                     || s.contains("blocks compared")
                     || s.contains("blocks match")
-            }) {
-                return Ok(());
-            }
-            ensure!(
-                replies.iter().any(|s| s.contains("outOfWorld")
-                    || s.contains("outside")
-                    || s.contains("not loaded")),
-                "unexpected region check: {replies:?}"
-            );
-        }
+            },
+            |s| s.contains("outOfWorld") || s.contains("outside") || s.contains("not loaded"),
+        )? {}
+        Ok(())
     }
 }
 
 /// Timed generation ends when all requested columns have been observed in memory.
 pub fn generate(server: &mut Server, side: i32) -> Result<Window> {
-    let start = server.begin()?;
+    let mut samples = Samples::default();
     let mut n = 0;
     for tile in Region::tiles(side) {
+        let start = server.begin()?;
         tile.load(server)?;
+        server.capture(start, &mut samples, Instant::now())?;
         n += (tile.end_x - tile.x + 1) * (tile.end_z - tile.z + 1);
-        tile.persist(server)?;
+        tile.release(server)?;
     }
     ensure!(n == side * side, "incomplete generation");
-    server.advance(1)?;
-    server.finish(start, 0, None)
+    server.summarize(samples, 0, None)
 }
 
 /// Keep the entire fixture loaded without connecting an observer.
@@ -128,7 +122,8 @@ pub fn mobs(server: &mut Server, count: u16, ticks: usize) -> Result<Window> {
     ensure!(server.census()? == expected, "did not summon {count} cows");
     let start = server.begin()?;
     server.advance(ticks)?;
-    let window = server.finish(start, 0, Some(expected))?;
+    let window = server.finish(start, 0, Some(expected), Instant::now())?;
+    ensure!(window.ticks == ticks, "incorrect measured tick count");
     ensure!(server.census()? == expected, "cow census changed");
     Ok(window)
 }
@@ -157,18 +152,14 @@ fn fill(lo: [i32; 3], hi: [i32; 3], margin: i32, block: &str) -> String {
 
 /// Limit the selector to one actor to avoid logging thousands of names.
 fn active(server: &mut Server) -> Result<bool> {
-    let replies = server.batch("testfor @e[type=tnt,c=1]")?;
-    for line in &replies {
-        if line.contains("commands.generic.noTargetMatch")
-            || line.contains("No targets matched selector")
-        {
-            return Ok(false);
-        }
-        if !failed(line) && (line.contains("commands.testfor.success") || line.contains("Found ")) {
-            return Ok(true);
-        }
-    }
-    bail!("cannot determine primed TNT count: {replies:?}")
+    server.query(
+        "testfor @e[type=tnt,c=1]",
+        |s| s.contains("commands.testfor.success") || s.contains("Found "),
+        |s| {
+            s.contains("commands.generic.noTargetMatch")
+                || s.contains("No targets matched selector")
+        },
+    )
 }
 
 /// Observe ignition before accepting an empty actor query as clearance.
@@ -191,14 +182,13 @@ pub fn detonate(server: &mut Server) -> Result<Window> {
         "TNT ignition did not produce a primed actor"
     );
     while active(server)? {}
-    server.advance(1)?;
-    server.finish(start, 0, None)
+    server.finish(start, 0, None, Instant::now())
 }
 
 /// Compare the stopped world with the dimensions of the original charge.
-pub fn inspect_blast(probe: &Probe, db: &Path) -> Result<Blast> {
+pub fn inspect_blast(probe: &Probe, db: &Path, deadline: std::time::Instant) -> Result<Blast> {
     let (lo, hi) = shell();
-    let blast: Blast = probe.inspect(json!({"database":db,"min":lo,"max":hi}))?;
+    let blast: Blast = probe.inspect(json!({"database":db,"min":lo,"max":hi}), deadline)?;
     let charge = SERVER_SUITE.tnt_dimensions.iter().product::<u32>();
     ensure!(
         blast.leftover_tnt <= charge
@@ -249,12 +239,16 @@ pub fn store(mut server: Server, probe: &Probe, db: &Path) -> Result<()> {
                 end_z: t.z + (dz + 5).min(5),
             };
             tile.load(&mut server)?;
-            tile.persist(&mut server)?;
+            tile.release(&mut server)?;
         }
     }
+    let deadline = server.deadline;
     server.flush()?;
     server.stop()?;
-    probe.inspect::<()>(json!({"database":db,"width":11,"centerX":t.x,"centerZ":t.z}))
+    probe.inspect::<()>(
+        json!({"database":db,"width":11,"centerX":t.x,"centerZ":t.z}),
+        deadline,
+    )
 }
 
 #[derive(Deserialize, Serialize)]
@@ -272,34 +266,48 @@ pub fn stream(
     spread: bool,
 ) -> Result<(Window, Delivery)> {
     let targets = targets(spread);
-    let mut clients = probe.clients(json!({"port":port,"targets":targets}))?;
-    let receive = |server: &mut Server| -> Result<String> {
+    let mut clients = probe.clients(json!({"port":port,"targets":targets}), server.deadline)?;
+    let receive = |server: &mut Server| -> Result<(Instant, String)> {
         loop {
             match clients.lines.try_recv() {
-                Ok(line) => return Ok(line),
+                Ok(receipt) => return Ok(receipt),
                 Err(TryRecvError::Empty) => {
-                    server.poll()?;
+                    if let Some(line) = server.poll()? {
+                        ensure!(!failed(&line), "streaming failed: {line}");
+                    }
                 }
                 Err(TryRecvError::Disconnected) => bail!("headless client disconnected"),
             }
         }
     };
-    ensure!(receive(server)? == "ready", "clients did not spawn");
+    ensure!(receive(server)?.1 == "ready", "clients did not spawn");
+    if server.native {
+        let mut quiet = 0;
+        while quiet < 5 {
+            server.advance(1)?;
+            let tick = server.ticks.last().unwrap();
+            quiet = if tick.chunks_sent == 0 && usize::from(tick.players_online) == targets.len() {
+                quiet + 1
+            } else {
+                0
+            };
+        }
+    }
     let commands = if server.native || !spread {
         teleports(spread)
     } else {
         "function cbench/spread".into()
     };
     let start = server.begin()?;
-    server.commands(&commands)?;
-    let data: Delivery = serde_json::from_str(&receive(server)?)?;
+    server.process.send(&commands)?;
+    let (arrival, received) = receive(server)?;
+    let window = server.finish(start, targets.len().try_into()?, None, arrival)?;
+    let data: Delivery = serde_json::from_str(&received)?;
     let expected: i32 = targets.iter().map(|t| (2 * t.radius + 1).pow(2)).sum();
     ensure!(
         data.chunks == expected as u32 && data.bytes > 0,
         "incomplete stream"
     );
-    server.advance(1)?;
-    let window = server.finish(start, targets.len().try_into()?, None)?;
     clients.send("stop")?;
     Ok((window, data))
 }

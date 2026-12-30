@@ -74,10 +74,34 @@ pub enum ServerImplementation {
     Bds,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneratorMode {
+    Bds,
+    UnastarBedrock,
+    UnastarStandaloneBds,
+    UnastarPlainsFallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TickSource {
+    UnastarProcessingMspt,
+    BdsPacedInterval,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerBenchmarkResult {
     pub implementation: ServerImplementation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_source: Option<TickSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator_mode: Option<GeneratorMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparable: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_below_resolution: bool,
     pub revision: String,
     pub hardware: ServerHardware,
     pub case: ServerCase,
@@ -124,6 +148,23 @@ impl ServerBenchmarkResult {
                         })
             }
         };
+        let bds = self.implementation == ServerImplementation::Bds;
+        if self
+            .tick_source
+            .is_some_and(|t| (t == TickSource::BdsPacedInterval) != bds)
+            || self
+                .generator_mode
+                .is_some_and(|g| (g == GeneratorMode::Bds) != bds)
+            || self.comparable == Some(true)
+                && matches!(
+                    self.generator_mode,
+                    Some(
+                        GeneratorMode::UnastarPlainsFallback | GeneratorMode::UnastarStandaloneBds
+                    )
+                )
+        {
+            return Err("inconsistent measurement source");
+        }
         if !revision_ok
             || (self.case == GenBds && self.implementation != ServerImplementation::Bds)
             || self.hardware.logical_cpus == 0
@@ -134,7 +175,8 @@ impl ServerBenchmarkResult {
         if self.seed != spec.seed
             || !spec.cases.contains(&self.case)
             || self.wall_ms == 0
-            || self.cpu_ms == 0
+            || (self.cpu_ms == 0) != self.cpu_below_resolution
+            || self.cpu_below_resolution && matches!(self.case, Gen101 | Gen301 | GenBds)
             || self.peak_rss_bytes == 0
         {
             return Err("invalid server workload, seed or counters");
@@ -191,6 +233,7 @@ impl ServerBenchmarkResult {
                 .map(|n| f64::from(n) * 1000. / self.wall_ms as f64),
             chunks_per_cpu_s: self
                 .chunks
+                .filter(|_| !self.cpu_below_resolution)
                 .map(|n| f64::from(n) * 1000. / self.cpu_ms as f64),
             exact_match_pct: self
                 .parity

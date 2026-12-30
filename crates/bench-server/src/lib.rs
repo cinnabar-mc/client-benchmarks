@@ -9,7 +9,7 @@ use bench_schema::{
     ParityDigest, Pipeline, SERVER_SUITE, SUITE, ServerBenchmarkResult,
     ServerCase::{self, *},
     ServerImplementation::{self, *},
-    TntResult,
+    TickSource, TntResult,
 };
 use clap::Args;
 use install::Install;
@@ -57,6 +57,9 @@ pub struct Options {
     /// Deadline per world in seconds, including startup and shutdown.
     #[arg(long,default_value_t=3600,value_parser=clap::value_parser!(u32).range(1..))]
     timeout: u32,
+    /// Existing parent directory for the disposable world.
+    #[arg(long)]
+    work_dir: Option<PathBuf>,
     /// New directory for result.json, report.json and report.html.
     #[arg(long)]
     out: PathBuf,
@@ -69,9 +72,17 @@ fn parse<T: DeserializeOwned>(s: &str) -> Result<T, String> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Sample {
+    format: DigestFormat,
     seed: u64,
     revision: String,
     hashes: Vec<String>,
+}
+
+/// Raw LevelDB hashes from older runs cannot be compared with decoded terrain.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DigestFormat {
+    BlocksAndBiomesV1,
 }
 
 /// A BDS build number is optional. Protocol versions may not drift between runs.
@@ -120,7 +131,20 @@ impl Sample {
     }
 }
 
+/// Linux often puts its temporary directory on an in-memory filesystem.
+#[cfg(target_os = "linux")]
+fn tmpfs(dir: &Path) -> Result<bool> {
+    const TMPFS_MAGIC: i64 = 0x01021994;
+    Ok(rustix::fs::statfs(dir)?.f_type as i64 == TMPFS_MAGIC)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tmpfs(_: &Path) -> Result<bool> {
+    Ok(false)
+}
+
 struct Run {
+    saved_to_tmpfs: bool,
     revision: String,
     window: Window,
     blast: Option<Blast>,
@@ -145,7 +169,11 @@ fn measure(
         install.kind,
         mobs.map(|n| format!(" ({n})")).unwrap_or_default()
     );
-    let world = tempfile::tempdir()?;
+    let world = match &options.work_dir {
+        Some(dir) => tempfile::tempdir_in(dir)?,
+        None => tempfile::tempdir()?,
+    };
+    let saved_to_tmpfs = tmpfs(world.path())?;
     let dir = world.path();
     let port = install::port()?;
     let deadline = Instant::now() + Duration::from_secs(options.timeout.into());
@@ -178,19 +206,21 @@ fn measure(
     }
     server.stop()?;
     let blast = if case == Tnt10164 {
-        Some(workload::inspect_blast(helper()?, &db)?)
+        Some(workload::inspect_blast(helper()?, &db, deadline)?)
     } else {
         None
     };
     let hashes = if generation(case) {
-        Some(
-            helper()?.inspect(json!({"database":db,"width":workload::width(case),
-            "sampleWidth":workload::width(Gen101),"samples":SERVER_SUITE.parity_chunks}))?,
-        )
+        Some(helper()?.inspect(
+            json!({"database":db,"width":workload::width(case),
+            "sampleWidth":workload::width(Gen101),"samples":SERVER_SUITE.parity_chunks}),
+            deadline,
+        )?)
     } else {
         None
     };
     Ok(Run {
+        saved_to_tmpfs,
         revision,
         window,
         blast,
@@ -212,10 +242,15 @@ fn report(
     reference: Option<&Sample>,
 ) -> Result<()> {
     let metrics = result.reduce().map_err(anyhow::Error::msg)?;
-    let complete = run.blast.as_ref().is_none_or(|b| b.leftover_tnt == 0);
+    let cleared = run.blast.as_ref().is_none_or(|b| b.leftover_tnt == 0);
+    let complete = cleared && result.comparable != Some(false);
     let details = json!({
-        "result":result,"metrics":metrics,"window":run.window,"complete":complete,
+        "result":result, "metrics":metrics, "window":run.window,
+        "complete":complete, "comparable":result.comparable,
+        "generator_mode":result.generator_mode, "tick_source":result.tick_source,
         "reference_revision":reference.map(|r|&r.revision),
+        "parity_format":reference.map(|r|&r.format),
+        "bds_self_match":reference.filter(|r|result.implementation==Bds && result.revision==r.revision).map(|_|&result.parity),
         "chunks_modified":run.blast.as_ref().map(|b|b.chunks_modified),
         "received_columns":run.delivery.as_ref().map(|d|d.chunks),
         "received_payload_bytes":run.delivery.as_ref().map(|d|d.bytes),
@@ -226,10 +261,12 @@ fn report(
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    let status = if complete {
-        "Complete"
-    } else {
+    let status = if !cleared {
         "Incomplete — TNT remains"
+    } else if !complete {
+        "Non-comparable — degraded terrain inputs"
+    } else {
+        "Complete"
     };
     let w = &run.window;
     let summary = if let Some(blast) = &run.blast {
@@ -238,10 +275,16 @@ fn report(
             blast.blocks_destroyed, blast.chunks_modified, blast.leftover_tnt
         )
     } else if let Some(mobs) = result.mobs {
-        format!(
-            "{mobs} cows · {} of {} ticks over 50 ms",
-            w.over_50_ms, w.ticks
-        )
+        match w.over_50_ms {
+            Some(n) => format!(
+                "{mobs} cows · {n} of {} processing ticks over 50 ms",
+                w.ticks
+            ),
+            None => format!(
+                "{mobs} cows · {} paced BDS intervals · {:.2} TPS",
+                w.ticks, w.tps
+            ),
+        }
     } else if let Some(d) = &run.delivery {
         format!(
             "{} clients · {} columns · {:.2} columns/s · {:.2} MiB/s payload",
@@ -252,7 +295,7 @@ fn report(
         )
     } else {
         format!(
-            "{} columns · {:.2} columns/s · {:.2} columns/CPU s · {:.2}% exact storage matches",
+            "{} columns · {:.2} columns/s · {:.2} columns/CPU s · {:.2}% exact block and biome matches",
             result.chunks.unwrap(),
             metrics.chunks_per_s.unwrap(),
             metrics.chunks_per_cpu_s.unwrap(),
@@ -268,27 +311,44 @@ section,pre{{background:#eef4f6;padding:1rem;overflow:auto}} h2{{font-size:1.15r
 code{{overflow-wrap:anywhere}} summary{{cursor:pointer;margin:1.5rem 0}}</style>
 <h1>{kind:?} · {case:?}</h1><code>{revision}</code>
 <h2>{status}</h2><p>{summary}</p><p>{warnings}</p>
-<section><b>{wall} ms</b> wall · {cpu} ms CPU · {rss:.1} MiB peak sampled RSS
-<h2>{source}</h2>{tps:.2} TPS · {mean:.3} ms mean · {p99:.3} ms p99 · {max:.3} ms maximum</section>
+<section><b>{wall} ms</b> wall · {cpu} CPU · {rss:.1} MiB peak sampled RSS
+<h2>{source}</h2>{timing}</section>
 <details><summary>Measurements and reduced rates</summary><pre>{escaped}</pre></details></html>"#,
         revision = result.revision,
         case = result.case,
         kind = result.implementation,
         wall = w.wall_ms,
-        cpu = w.cpu_ms,
+        cpu = if w.cpu_below_resolution {
+            "below resolution".into()
+        } else {
+            format!("{} ms", w.cpu_ms)
+        },
         rss = w.peak_rss_bytes as f64 / 1048576.,
         warnings = w.terrain_warnings.join(" "),
-        source = w.tick_source,
-        tps = w.tps,
-        mean = w.mean_tick_ms,
-        p99 = w.p99_tick_ms,
-        max = w.max_tick_ms
+        source = match w.tick_source {
+            TickSource::BdsPacedInterval => "BDS paced tick intervals (includes idle time)",
+            TickSource::UnastarProcessingMspt => "Unastar processing time (MSPT)",
+        },
+        timing = if w.ticks == 0 {
+            "Delivery completed before a full tick was observed".to_owned()
+        } else {
+            format!(
+                "{:.2} TPS · {:.3} ms mean · {:.3} ms p99 · {:.3} ms maximum",
+                w.tps, w.mean_tick_ms, w.p99_tick_ms, w.max_tick_ms
+            )
+        }
     );
     save(&dir.join("result.json"), result)?;
     save(&dir.join("report.json"), &details)?;
     File::create_new(dir.join("report.html"))?.write_all(html.as_bytes())?;
     println!("{text}");
-    ensure!(complete, "incomplete detonation, see report.json");
+    Ok(())
+}
+
+/// Only publish a fully validated set of results, including incomplete TNT evidence.
+fn publish(staged: tempfile::TempDir, out: &Path) -> Result<()> {
+    ensure!(!out.exists(), "choose a new output directory");
+    fs::rename(staged.path(), out)?;
     Ok(())
 }
 
@@ -322,9 +382,13 @@ pub fn run(options: Options) -> Result<()> {
     );
     let install = Install::find(&options, kind)?;
     ensure!(!options.out.exists(), "choose a new output directory");
-    if let Some(parent) = options.out.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = options
+        .out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staged = tempfile::tempdir_in(parent)?;
     let scratch = tempfile::tempdir()?;
     let probe = (case != Mobs)
         .then(|| Probe::build(scratch.path()))
@@ -337,6 +401,7 @@ pub fn run(options: Options) -> Result<()> {
                 Install::find(&options, Bds).context("generation needs --reference or BDS")?;
             let r = measure(&options, &bds, GenBds, None, probe.as_ref())?;
             Sample {
+                format: DigestFormat::BlocksAndBiomesV1,
                 seed: SERVER_SUITE.seed,
                 revision: r.revision,
                 hashes: r.hashes.context("missing BDS sample")?,
@@ -344,8 +409,8 @@ pub fn run(options: Options) -> Result<()> {
         };
         sample.validate()?;
         if options.reference_only {
-            fs::create_dir(&options.out)?;
-            return save(&options.out.join("reference.json"), &sample);
+            save(&staged.path().join("reference.json"), &sample)?;
+            return publish(staged, &options.out);
         }
         Some(sample)
     } else {
@@ -355,14 +420,14 @@ pub fn run(options: Options) -> Result<()> {
     if case == Mobs && options.mobs.is_none() {
         counts = SERVER_SUITE.mob_counts.into_iter().map(Some).collect();
     }
-    fs::create_dir(&options.out)?;
+    let mut cleared = true;
     for &mobs in &counts {
         let dir = if counts.len() > 1 {
-            let dir = options.out.join(format!("mobs-{}", mobs.unwrap()));
+            let dir = staged.path().join(format!("mobs-{}", mobs.unwrap()));
             fs::create_dir(&dir)?;
             dir
         } else {
-            options.out.clone()
+            staged.path().to_path_buf()
         };
         let run = measure(&options, &install, case, mobs, probe.as_ref())?;
         let w = &run.window;
@@ -374,6 +439,7 @@ pub fn run(options: Options) -> Result<()> {
             let digest = reference.compare(hashes)?;
             if kind == Bds {
                 let sample = Sample {
+                    format: DigestFormat::BlocksAndBiomesV1,
                     seed: SERVER_SUITE.seed,
                     revision: run.revision.clone(),
                     hashes: hashes.to_vec(),
@@ -387,6 +453,13 @@ pub fn run(options: Options) -> Result<()> {
         };
         let result = ServerBenchmarkResult {
             implementation: kind,
+            tick_source: Some(w.tick_source),
+            generator_mode: Some(w.generator_mode),
+            comparable: Some(
+                w.terrain_warnings.is_empty()
+                    && run.blast.as_ref().is_none_or(|b| b.leftover_tnt == 0),
+            ),
+            cpu_below_resolution: w.cpu_below_resolution,
             revision: run.revision.clone(),
             hardware: server::hardware()?,
             case,
@@ -401,13 +474,13 @@ pub fn run(options: Options) -> Result<()> {
             },
             pipeline: Pipeline {
                 lighting: true,
-                saved_to_tmpfs: false,
+                saved_to_tmpfs: run.saved_to_tmpfs,
                 entity_spawning: false,
             },
             parity,
             players: (case == Spread100).then_some(100),
             mobs,
-            worst_tick_ms: Some(w.max_tick_ms.ceil() as u64),
+            worst_tick_ms: w.worst_tick_ms(),
             tnt: run.blast.as_ref().map(|b| TntResult {
                 dimensions: SERVER_SUITE.tnt_dimensions,
                 blocks_destroyed: b.blocks_destroyed,
@@ -415,8 +488,11 @@ pub fn run(options: Options) -> Result<()> {
                 total_clear_ms: w.wall_ms,
             }),
         };
+        cleared &= run.blast.as_ref().is_none_or(|b| b.leftover_tnt == 0);
         report(&dir, &result, &run, reference.as_ref())?;
     }
+    publish(staged, &options.out)?;
+    ensure!(cleared, "incomplete detonation, see report.json");
     Ok(())
 }
 
@@ -428,6 +504,7 @@ mod tests {
     fn parity_checks_the_complete_independent_bds_sample() {
         let n = SERVER_SUITE.parity_chunks as usize;
         let mut sample = Sample {
+            format: DigestFormat::BlocksAndBiomesV1,
             seed: SERVER_SUITE.seed,
             revision: format!("{}.3", SUITE.bedrock_version),
             hashes: vec!["1".repeat(64); n],
@@ -442,5 +519,23 @@ mod tests {
         sample.seed -= 1;
         sample.revision = SUITE.server_revision.clone();
         assert!(sample.compare(&measured).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detect_tmpfs_on_the_actual_work_directory() {
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() {
+            eprintln!("missing fixture /dev/shm");
+            return;
+        }
+        let tmp = tempfile::tempdir_in(shm).unwrap();
+        assert!(tmpfs(tmp.path()).unwrap());
+    }
+
+    #[test]
+    fn reject_legacy_raw_byte_digests() {
+        let legacy = json!({"revision":SUITE.bedrock_version,"seed":SERVER_SUITE.seed,"hashes":[]});
+        assert!(serde_json::from_value::<Sample>(legacy).is_err());
     }
 }

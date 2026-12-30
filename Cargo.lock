@@ -89,6 +89,7 @@ dependencies = [
  "anyhow",
  "bench-schema",
  "clap",
+ "rustix",
  "serde",
  "serde_json",
  "sysinfo",

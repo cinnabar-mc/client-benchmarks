@@ -4,9 +4,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
     env, fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
+    time::Instant,
 };
 
 pub struct Probe(PathBuf);
@@ -35,24 +35,19 @@ impl Probe {
         Ok(Self(exe))
     }
 
-    pub fn clients(&self, request: Value) -> Result<Process> {
-        let mut process = Process::start(&mut Command::new(&self.0))?;
+    pub fn clients(&self, request: Value, deadline: Instant) -> Result<Process> {
+        let mut process = Process::start(&mut Command::new(&self.0), deadline)?;
         process.send(&request.to_string())?;
         Ok(process)
     }
 
-    pub fn inspect<T: DeserializeOwned>(&self, request: Value) -> Result<T> {
-        let mut child = Command::new(&self.0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(request.to_string().as_bytes())?;
-        let out = child.wait_with_output()?;
-        ensure!(out.status.success(), "world inspection failed");
-        Ok(serde_json::from_slice(&out.stdout)?)
+    pub fn inspect<T: DeserializeOwned>(&self, request: Value, deadline: Instant) -> Result<T> {
+        let out = Process::output(
+            &mut Command::new(&self.0),
+            Some(request.to_string()),
+            deadline,
+        )
+        .context("world inspection failed")?;
+        Ok(serde_json::from_str(&out)?)
     }
 }
