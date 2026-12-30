@@ -7,3 +7,4 @@ end = [4096, 115, 0]
 pitch = 20
 yaw = 0
 flight = true
+operator = "Measure the flight observation optically. The server cannot see which columns a client has drawn."

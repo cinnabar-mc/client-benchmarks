@@ -397,3 +397,249 @@ fn excess_archive_entries_are_rejected_before_the_manifest() {
             .contains("too many bundle members")
     );
 }
+
+#[test]
+fn plans_name_confirmed_limits_and_what_the_operator_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = |clients: &str, scenes: &str| {
+        let args = [
+            "plan",
+            "--collector",
+            "presentmon",
+            "--clients",
+            clients,
+            "--scenes",
+            scenes,
+        ];
+        ok(dir.path(), &args)
+    };
+    let text = plan("cinnabar,perlin", "armor_200,hud_ui");
+    assert!(
+        text.contains("Limit · Cinnabar · Draws at most 128 name tags"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Operator · Press the inventory key every five seconds"),
+        "{text}"
+    );
+    // Another client's limit says nothing about these two.
+    assert!(!plan("perlin,retail", "armor_200").contains("Limit ·"));
+}
+
+#[test]
+fn stages_and_recordings_check_their_inputs_before_starting_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("server"), "").unwrap();
+    fs::create_dir(root.join("data")).unwrap();
+    let runtime = [
+        "--unastar",
+        "./server",
+        "--game-data",
+        "data",
+        "--java-jar",
+        "server",
+    ];
+    let fail = |args: &[&str], expected: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_client-benchmarks"))
+            .args(args)
+            .current_dir(root)
+            .env_remove("UNASTAR_SERVER")
+            .env_remove("UNASTAR_BDS_DIR")
+            .env("PATH", "")
+            .env_remove("UNASTAR_JAVA_SERVER_JAR")
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains(expected),
+            "{args:?}: {error}"
+        );
+    };
+    fail(&["prepare", "--worlds", "worlds"], "set UNASTAR_SERVER");
+    fail(
+        &["prepare", "--worlds", "worlds", "--unastar", "missing"],
+        "--unastar does not exist",
+    );
+    fail(
+        &["prepare", "--worlds", "worlds", "--unastar", "./server"],
+        "set UNASTAR_BDS_DIR",
+    );
+    fail(
+        &["prepare", "--worlds", "worlds", "--scenes", "vista_13"],
+        "vista_13",
+    );
+    ok(
+        root,
+        &[
+            "plan",
+            "--collector",
+            "presentmon",
+            "--scenes",
+            "overdraw",
+            "--out",
+            "input",
+        ],
+    );
+    let serve = ["serve", "input", "--worlds", "worlds", "--visit"];
+    fail(
+        &[&serve[..], &["9"], &runtime].concat(),
+        "unknown visit number",
+    );
+    fail(
+        &[&serve[..], &["1"], &runtime].concat(),
+        "prepare --scenes overdraw",
+    );
+    let record = [
+        "record",
+        "--worlds",
+        "worlds",
+        "--out",
+        "videos",
+        "--checkout",
+    ];
+    fail(&[&record[..], &["none"], &runtime].concat(), "--checkout");
+    fail(
+        &[&record[..], &["data"], &runtime].concat(),
+        "cinnabar not found",
+    );
+    fail(
+        &[&record[..], &["data", "--speed", "33"], &runtime].concat(),
+        "flight speeds",
+    );
+    fail(
+        &[&record[..], &["data", "--seconds", "90"], &runtime].concat(),
+        "5..=60",
+    );
+    assert!(!root.join("videos").exists());
+}
+
+/// Write an executable script from another process, so that no parallel test keeps it busy.
+#[cfg(unix)]
+fn script(path: &Path, text: &str) {
+    let mut writer = Command::new("sh")
+        .args(["-c", "cat > \"$0\" && chmod +x \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = writer.stdin.take().unwrap();
+    input.write_all(text.as_bytes()).unwrap();
+    drop(input);
+    assert!(writer.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interrupted_build_stops_its_server_and_removes_its_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let pid = root.join("pid");
+    // It takes players but never answers a command.
+    script(
+        &root.join("server"),
+        &format!(
+            "#!/bin/sh\necho 't INFO unastar::server::runtime: Server ready'\n\
+             echo $$ > '{0}.new'; mv '{0}.new' '{0}'\nexec sleep 60\n",
+            pid.display()
+        ),
+    );
+    fs::create_dir(root.join("data")).unwrap();
+    let args = [
+        "prepare",
+        "--scenes",
+        "hud_ui",
+        "--worlds",
+        "worlds",
+        "--unastar",
+        "./server",
+        "--game-data",
+        "data",
+        "--java-jar",
+        "server",
+    ];
+    let mut build = Command::new(env!("CARGO_BIN_EXE_client-benchmarks"))
+        .args(args)
+        .current_dir(root)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !pid.exists() {
+        assert!(start.elapsed().as_secs() < 20);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let server = fs::read_to_string(&pid).unwrap();
+    let kill = |signal: &str, pid: &str| {
+        let kill = Command::new("kill").args([signal, pid.trim()]).output();
+        kill.unwrap().status.success()
+    };
+    assert!(kill("-INT", &build.id().to_string()));
+    let status = build.wait().unwrap();
+    let alive = kill("-0", &server);
+    if alive {
+        kill("-KILL", &server);
+    }
+    assert!(!alive, "the server still runs");
+    let mut error = String::new();
+    build.stderr.unwrap().read_to_string(&mut error).unwrap();
+    assert!(
+        !status.success() && error.contains("interrupted"),
+        "{error}"
+    );
+    let left: Vec<_> = fs::read_dir(root.join("worlds"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["hud_ui.log"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_starts_a_served_scene_with_a_new_mangohud_log() {
+    use std::{io::BufRead, thread::sleep, time::Duration};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root, Collector::Mangohud);
+    fs::create_dir(root.join("logs")).unwrap();
+    let enter = |phase: &str| {
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        let state = json!({
+            "attempt": 1, "visit": 1, "phase": phase, "beat_ms": now, "started_ms": now,
+        });
+        // In place, as replacing a file can wait for the disk.
+        let mut file = fs::File::options();
+        file.create(true).truncate(false).write(true);
+        let mut file = file.open(root.join("input/server/stage.json")).unwrap();
+        write!(file, "{state:<160}").unwrap();
+    };
+    enter("ready");
+    let mut capture = Command::new(env!("CARGO_BIN_EXE_client-benchmarks"))
+        .args(["capture", "input", "--visit", "1"])
+        .args(["--mangohud-logs", "logs"])
+        .current_dir(root)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = std::io::BufReader::new(capture.stdout.take().unwrap());
+    let mut text = String::new();
+    output.read_line(&mut text).unwrap();
+    assert!(text.contains("Start logging"), "{text}");
+    let request = root.join("input/server/start-request");
+    assert!(!request.exists());
+    fs::write(root.join("logs/game.csv"), "os,cpu\n").unwrap();
+    for _ in 0..500 {
+        if request.exists() {
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    assert!(request.exists());
+    enter("running");
+    output.read_to_string(&mut text).unwrap();
+    assert!(capture.wait().unwrap().success(), "{text}");
+    assert!(
+        text.contains("game.csv") && text.contains("mangohud.csv"),
+        "{text}"
+    );
+}

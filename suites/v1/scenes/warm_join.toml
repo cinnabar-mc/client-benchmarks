@@ -7,3 +7,4 @@ end = [8, 73, 8]
 pitch = 0
 yaw = 0
 join = true
+operator = "Connect when told to. Measure join_ms from connecting to the first playable, visible frame."

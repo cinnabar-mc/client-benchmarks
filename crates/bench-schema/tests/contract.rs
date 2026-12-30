@@ -384,13 +384,8 @@ fn workload(scene: Scene) -> Manifest {
 fn full_detail_probes_and_memory_guard_cannot_be_bypassed() {
     let mut m = workload(Scene::Vista96Full);
     assert!(m.reduce().unwrap().pairs.len() == 1);
-    for i in 0..4 {
-        m.visits[i]
-            .observation
-            .census
-            .as_mut()
-            .unwrap()
-            .detail_probes[i] = false;
+    for (i, visit) in m.visits.iter_mut().enumerate().take(4) {
+        visit.observation.census.as_mut().unwrap().detail_probes[i] = false;
     }
     m.visits[0]
         .observation

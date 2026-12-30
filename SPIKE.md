@@ -5,10 +5,10 @@ Use a trusted release of each client and the same local snapshot for every visit
 ## Prepare one host
 
 1. Check `unastar --capabilities` for 1.26.70 and NetherNet. Independently check the Unastar build against the revision printed by `client-benchmarks doctor`. The capability line cannot establish a commit.
-2. Generate the plan below. It compares Cinnabar and Perlin by default. It creates a loopback server configuration under `input/server`, private recording folders, a settings target and the census specification. Restore the prepared world to `input/server/worlds/default` and provide its required local data. An empty world is useful for testing connection and capture only.
-3. In a second terminal, run `cd input/server` then `unastar`. Leave it running. In the original terminal run `client-benchmarks doctor --probe` and connect to `127.0.0.1:19132`. After joining, run `op <player-name>` in the local Unastar console for the connected test player. Keep `allow_cheats = true`. Operator permission is required for `/camera`. Confirm each client follows the printed pose. The probe checks only the TCP listener.
-4. Record Cinnabar, Perlin, Perlin, Cinnabar in that order. Restore the scene and reset caches consistently. Put the player anchor near the subjects, set the printed pose, verify the actual profile and take the untimed census. Start with the static `vista_12` overlook. Hide the HUD for the calibration image. The CLI programs no actors and sends no camera packets.
-5. Follow the plan’s timed HUD setting. Show the in-game HUD for `hud_ui` and `armor_200` and hide it for all other scenes. Start each capture after the 30 s warmup. Keep the client focused for the entire 60 s capture. Use a second terminal over SSH, a delayed command or a second operator. For a delayed command, refocus before the warmup begins.
+2. Generate the plan below. It compares Cinnabar and Perlin by default. It creates a loopback server configuration under `input/server`, private recording folders, a settings target and the census specification. Build its world with `client-benchmarks prepare --worlds worlds --scenes vista_12` as described in the [README](README.md#scene-worlds).
+3. In a second terminal, run `client-benchmarks serve input --visit 1 --worlds worlds` and connect to `127.0.0.1:19132` when it asks. It restores the world, sets the pose and warms up for 30 s. Confirm that each client follows the pose. To run a `vista_*` visit by hand instead, copy its world to `input/server/worlds/default`, start `unastar` in `input/server`, enter the printed commands in its console with `@a` in place of `@s` and time the warmup yourself. Other scenes need the scripts that `serve` adds.
+4. Record Cinnabar, Perlin, Perlin, Cinnabar in that order. Serve each visit anew and reset caches consistently. Verify the actual profile and take the untimed census while the scene waits. Start with the static `vista_12` overlook. Hide the HUD for the calibration image.
+5. Follow the plan’s timed HUD setting. Show the in-game HUD for `hud_ui` and `armor_200` and hide it for all other scenes. Start `capture` at any time after `serve`. It waits for the warmup and starts the scene. Without `serve`, start it after the 30 s warmup. Keep the client focused for the entire 60 s capture. Use a second terminal over SSH, a delayed command or a second operator. For a delayed command, refocus before the warmup begins.
 
 ## Windows RX 570
 
@@ -53,7 +53,13 @@ Metal writes a batch about once per second at 60 FPS. At high frame rates it wri
 
 ## Linux
 
-Use [MangoHud](https://github.com/flightlessmango/MangoHud) on Wayland with `MANGOHUD_CONFIG=log_interval=0,log_duration=60,output_folder=/path/to/private/logs`. Generate the same plan with `--collector mangohud`. Start logging after warmup. Put the per-frame CSV in each visit's `mangohud.csv` and supply measured `wall_ms`. Preserve the original `os,cpu,gpu,…` header, system information row and frame header. Aggregate logs are unsuitable.
+Use [MangoHud](https://github.com/flightlessmango/MangoHud) on Wayland with `MANGOHUD_CONFIG=log_interval=0,log_duration=60,output_folder=/path/to/private/logs`. Generate the same plan with `--collector mangohud`. MangoHud records by itself, so `capture` only starts the scene that `serve` runs:
+
+```sh
+client-benchmarks capture input --visit 1 --mangohud-logs /path/to/private/logs
+```
+
+It waits for the warmup and asks for the logging key, by default Shift_L+F2. The scene starts as soon as MangoHud creates its log, which it does with the first frame. It refuses a log that began earlier: stop that log, then capture again. `cold_join` and `warm_join` have no capture on Linux yet, because nobody can start the log exactly when the client connects. Put that per-frame CSV in the visit's `mangohud.csv` and supply measured `wall_ms`. Discard it if `serve` fails. Preserve the original `os,cpu,gpu,…` header, system information row and frame header. Aggregate logs are unsuitable.
 
 ## Complete the observations
 

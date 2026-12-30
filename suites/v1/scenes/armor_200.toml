@@ -8,3 +8,7 @@ pitch = 12
 yaw = 0
 actors = 200
 nametags = 200
+
+[[limits]]
+client = "cinnabar"
+reason = "Draws at most 128 name tags, so its census misses 72 of 200."

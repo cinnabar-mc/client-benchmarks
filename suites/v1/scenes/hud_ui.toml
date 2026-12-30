@@ -6,3 +6,4 @@ start = [3072, 74, -32]
 end = [3072, 74, -32]
 pitch = 12
 yaw = 0
+operator = "Press the inventory key every five seconds from the start of the window."
