@@ -53,13 +53,15 @@ pub struct World {
     pub pack: Vec<PackFile>,
 }
 
-/// Commands that freeze time, weather and natural spawning.
-pub const FREEZE: [&str; 5] = [
+/// Commands that freeze time, weather, natural spawning and random ticks.
+pub const FREEZE: [&str; 6] = [
     "gamerule dodaylightcycle false",
     "time set noon",
     "weather clear",
     "gamerule doweathercycle false",
     "gamerule domobspawning false",
+    // Grass that spreads or dies would make two builds differ and rebuild chunks during a visit.
+    "gamerule randomtickspeed 0",
 ];
 
 /// Chunks generated beyond the render distance, so that no visit generates terrain.
