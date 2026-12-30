@@ -114,6 +114,14 @@ fn commands_fit_the_servers_limits() {
                 step.area
             );
             for command in &step.commands {
+                if let Some(numbers) = command.strip_prefix("testforblocks ") {
+                    let n: Vec<i32> = numbers.split(' ').flat_map(str::parse).collect();
+                    // The empty reference lies between the terrain and the top of the world.
+                    assert!(
+                        n[7] > n[4] && n[7] > 255 && n[7] + n[4] - n[1] < 320,
+                        "{command}"
+                    );
+                }
                 let Some((part, _)) = parse(command) else {
                     continue;
                 };
@@ -428,7 +436,7 @@ fn visits_use_the_specified_poses_and_scripts() {
         assert_eq!(visit.pose.is_empty(), rail.join, "{}", scene.name());
         if !rail.join {
             assert_eq!(
-                visit.pose[1],
+                visit.pose[0],
                 camera_set("@a", rail.start, rail.pitch, rail.yaw)
             );
         }

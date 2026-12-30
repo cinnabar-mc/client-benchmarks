@@ -175,6 +175,8 @@ const BATCH: usize = 256;
 /// The server keeps ten ticking areas of at most 100 chunks.
 const AREAS: usize = 10;
 const AREA_SIDE: usize = 10;
+/// Areas that may be in memory at once. The server keeps each for five seconds after its release.
+const UNSAVED: usize = 80;
 
 pub struct Server {
     child: Child,
@@ -327,22 +329,26 @@ impl Server {
         Ok(answers.into_iter().map(|answer| answer.ok).collect())
     }
 
-    /// Generate every chunk of an area of any size. `progress` gets the number of finished chunks.
+    /// Generate and save every chunk of an area of any size. `progress` gets the number of
+    /// finished chunks.
     pub fn generate(&mut self, area: Area, mut progress: impl FnMut(u32)) -> Result<()> {
         let mut waiting = area.tiles(AREA_SIDE).into_iter();
         let mut free: Vec<_> = (0..AREAS).collect();
-        let mut active = vec![];
+        let (mut active, mut saving) = (vec![], vec![]);
         let mut done = 0;
         let mut last = Instant::now();
         loop {
+            // The server generates faster than it saves and keeps the rest in memory.
+            let room = UNSAVED.saturating_sub(active.len() + saving.len());
             let added: Vec<_> = std::iter::from_fn(|| {
                 let tile = (!free.is_empty()).then(|| waiting.next())??;
                 Some((free.pop()?, tile))
             })
+            .take(room)
             .collect();
             self.hold(&added)?;
             active.extend(added);
-            if active.is_empty() {
+            if active.is_empty() && saving.is_empty() {
                 return Ok(());
             }
             let mut loaded = self.loaded(&active)?.into_iter();
@@ -350,15 +356,39 @@ impl Server {
                 .into_iter()
                 .partition(|_| loaded.next() == Some(true));
             active = rest;
-            if !ready.is_empty() {
-                last = Instant::now();
-                self.release(ready.iter().map(|(slot, _)| *slot))?;
-                free.extend(ready.iter().map(|(slot, _)| *slot));
-                done += ready.iter().map(|(_, tile)| tile.chunks()).sum::<u32>();
+            self.release(ready.iter().map(|(slot, _)| *slot))?;
+            free.extend(ready.iter().map(|(slot, _)| *slot));
+            let before = saving.len();
+            let mut kept = self.in_memory(&saving)?.into_iter();
+            saving.retain(|tile: &Area| {
+                let keep = kept.next() == Some(true);
+                done += if keep { 0 } else { tile.chunks() };
+                keep
+            });
+            if saving.len() < before {
                 progress(done);
             }
-            ensure!(last.elapsed() < LOAD, "chunks did not load");
+            if saving.len() < before || !ready.is_empty() {
+                last = Instant::now();
+            }
+            saving.extend(ready.into_iter().map(|(_, tile)| tile));
+            ensure!(last.elapsed() < LOAD, "chunks did not load or save");
         }
+    }
+
+    /// Which areas still have chunks in memory. A chunk leaves it on its way to storage. Five of
+    /// them stand for the area, because stopping the server saves any others.
+    fn in_memory(&mut self, tiles: &[Area]) -> Result<Vec<bool>> {
+        const SAMPLES: usize = 5;
+        let test = |tile: &Area| {
+            let ([x, z], [x1, z1]) = (tile.min, tile.max);
+            let middle = [(x + x1).div_euclid(2), (z + z1).div_euclid(2)];
+            [[x, z], [x1, z], middle, [x, z1], [x1, z1]]
+                .map(|[x, z]| format!("testforblock {} 310 {} air", x * 16 + 8, z * 16 + 8))
+        };
+        let answers = self.ask(&tiles.iter().flat_map(test).collect::<Vec<_>>())?;
+        let any = |samples: &[Answer]| samples.iter().any(|answer| answer.ok);
+        Ok(answers.chunks(SAMPLES).map(any).collect())
     }
 
     /// Keep an area loaded while `work` runs.

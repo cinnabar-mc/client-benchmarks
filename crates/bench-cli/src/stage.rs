@@ -176,6 +176,7 @@ pub fn open(
     scene: Scene,
     visit: &Visit,
     inputs: &Inputs,
+    log: &Path,
 ) -> Result<Server> {
     let snapshot = Snapshot::open(worlds, visit.world, scene)?;
     snapshot.restore(worlds, server)?;
@@ -195,7 +196,7 @@ pub fn open(
     );
     fs::write(server.join("unastar.toml"), text)?;
     println!("World {} · {}", visit.world, snapshot.digest()?);
-    Server::start(inputs, server, &server.join("server.log"))
+    Server::start(inputs, server, log)
 }
 
 /// Wait for one event while keeping the stage alive.
@@ -240,7 +241,9 @@ pub fn serve(root: &Path, number: u16, worlds: &Path, inputs: &Inputs) -> Result
     let slot = find_slot(root, number)?;
     let (scene, rail) = (slot.scene, slot.scene.rail());
     let visit = Visit::of(scene, slot.speed_bps, SUITE.window_seconds);
-    let mut server = open(&root.join("server"), worlds, scene, &visit, inputs)?;
+    let folder = root.join("server");
+    let log = folder.join("server.log");
+    let mut server = open(&folder, worlds, scene, &visit, inputs, &log)?;
     let stage = &mut Stage::new(root, number)?;
     println!(
         "{} · join {} with {}",

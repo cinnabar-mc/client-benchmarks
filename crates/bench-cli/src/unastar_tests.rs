@@ -122,6 +122,8 @@ while read -r line; do
       tests=$((tests + 1))
       if [ $tests -le "${FAKE_LOADING:-0}" ]; then echo "t ERROR console: commands.generic.outOfWorld"
       else echo "t INFO console: commands.compare.success"; fi;;
+    # A released chunk leaves the memory at once.
+    testforblock\ *\ 310\ *) echo "t ERROR console: commands.testforblock.outOfWorld";;
     "scoreboard players test"*) echo "t INFO console: commands.scoreboard.players.test.success";;
     bad*) echo "t ERROR console: commands.generic.unknown";;
     crash*) echo "t ERROR unastar::storage: disk full";;

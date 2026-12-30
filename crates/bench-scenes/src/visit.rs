@@ -71,10 +71,7 @@ impl Visit {
             // Hold the ordinary view at the spawn point.
             return visit;
         }
-        visit.pose = vec![
-            "effect @a invisibility 99999 0 true".into(),
-            camera_set("@a", rail.start, rail.pitch, rail.yaw),
-        ];
+        visit.pose = vec![camera_set("@a", rail.start, rail.pitch, rail.yaw)];
         if rail.start != rail.end {
             visit.start = vec![camera_ease("@a", seconds, rail.end, rail.pitch, rail.yaw)];
         }

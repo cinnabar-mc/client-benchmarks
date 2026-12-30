@@ -8,8 +8,8 @@ pub struct Cuboid {
 /// The most blocks that one `/fill` takes is 32 cubed.
 const FILL_SIDE: usize = 32;
 
-/// Nothing generates this high, so checks compare against it.
-const EMPTY_Y: i32 = 270;
+/// The highest layer of the world. Checks compare against the empty blocks below it.
+const TOP: i32 = 319;
 
 impl Cuboid {
     pub fn new(x: [i32; 2], y: [i32; 2], z: [i32; 2]) -> Self {
@@ -46,7 +46,9 @@ impl Cuboid {
     /// A check that succeeds only if the whole box is air.
     pub fn is_air(&self) -> String {
         let ([x, y, z], [x1, y1, z1]) = (self.min, self.max);
-        format!("testforblocks {x} {y} {z} {x1} {y1} {z1} {x} {EMPTY_Y} {z} all")
+        let empty = TOP - (y1 - y);
+        assert!(empty > 255, "nothing tells whether the reference is empty");
+        format!("testforblocks {x} {y} {z} {x1} {y1} {z1} {x} {empty} {z} all")
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {

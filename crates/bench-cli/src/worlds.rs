@@ -186,10 +186,6 @@ fn server_dir(parent: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
     Ok((dir, world))
 }
 
-/// The server generates chunks faster than it saves them, and keeps the rest in memory. Stopping it
-/// saves them all, so restart it after at most this many chunks squared.
-const SESSION_SIDE: usize = 128;
-
 fn build(scene: Scene, out: &Path, inputs: &Inputs, hashes: &[String; 3]) -> Result<Snapshot> {
     let recipe_sha256 = recipe(&World::of(scene))?;
     let world = World::of(scene);
@@ -207,22 +203,16 @@ fn build(scene: Scene, out: &Path, inputs: &Inputs, hashes: &[String; 3]) -> Res
     for step in &world.build {
         server.step(step)?;
     }
-    server.stop()?;
     let terminal = io::stdout().is_terminal();
-    let mut finished = 0;
-    for part in world.terrain.tiles(SESSION_SIDE) {
-        let mut server = Server::start(inputs, dir.path(), &log)?;
-        server.generate(part, |done| {
-            if terminal {
-                print!("\r{} · {} of {columns} columns", world.id, finished + done);
-            }
-        })?;
-        finished += part.chunks();
-        server.stop()?;
-    }
+    server.generate(world.terrain, |done| {
+        if terminal {
+            print!("\r{} · {done} of {columns} columns", world.id);
+        }
+    })?;
     if terminal {
         println!();
     }
+    server.stop()?;
 
     // Reopen a copy, because only the saved world counts.
     let staged = tempfile::tempdir_in(out)?;

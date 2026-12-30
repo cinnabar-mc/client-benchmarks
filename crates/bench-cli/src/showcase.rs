@@ -1,6 +1,6 @@
 //! Films each scene with Cinnabar. Nothing here produces or touches a benchmark result.
 use crate::{
-    adapters::write_json,
+    adapters::{read_json, write_json},
     stage,
     unastar::{Event, Inputs, Server, existing},
 };
@@ -146,7 +146,7 @@ impl Drop for Mcp {
 
 /// The benchmark profile's look, in the client's own settings.
 fn settings(scene: Scene) -> Value {
-    json!({"values": {
+    json!({"schema": 4, "values": {
         "render_distance": scene.rail().render_distance,
         "field_of_view": 70,
         "vsync": 0,
@@ -192,7 +192,7 @@ pub fn record(
             options,
             [&client, &mcp, &checkout],
         )
-        .with_context(|| format!("{} was not recorded", scene.name()))?;
+        .with_context(|| format!("{0} was not recorded. Read {0}.server.log", scene.name()))?;
         clips.push(clip);
     }
     write_json(&out.join("showcase.json"), &clips)?;
@@ -213,10 +213,12 @@ fn film(
     let visit = Visit::of(scene, speed, options.seconds);
     let temp = tempfile::tempdir()?;
     let (home, folder) = (temp.path().join("home"), temp.path().join("server"));
-    fs::create_dir(&home)?;
+    fs::create_dir_all(home.join("config"))?;
     fs::create_dir(&folder)?;
-    write_json(&home.join("settings.json"), &settings(scene))?;
-    let mut server = stage::open(&folder, worlds, scene, &visit, inputs)?;
+    write_json(&home.join("config/settings.json"), &settings(scene))?;
+    // Outside the temporary folder, so that it outlives a failed recording.
+    let log = out.join(format!("{}.server.log", scene.name()));
+    let mut server = stage::open(&folder, worlds, scene, &visit, inputs, &log)?;
     let mut command = Command::new(mcp);
     command.arg("--repo").arg(checkout).current_dir(checkout);
     let mut mcp = Mcp::start(command)?;
@@ -238,14 +240,14 @@ fn film(
     let length = Duration::from_secs(options.seconds.into());
     if rail.join {
         if scene == Scene::WarmJoin {
-            join(&mut mcp, &mut server, &connect)?;
+            join(&mut mcp, &mut server, &connect, scene)?;
         }
         mcp.call("record_start", start)?;
         let began = Instant::now();
-        join(&mut mcp, &mut server, &connect)?;
+        join(&mut mcp, &mut server, &connect, scene)?;
         std::thread::sleep(length.saturating_sub(began.elapsed()));
     } else {
-        join(&mut mcp, &mut server, &connect)?;
+        join(&mut mcp, &mut server, &connect, scene)?;
         stage::settle(&mut server, &visit, scene, |_| {
             std::thread::sleep(Duration::from_secs(2));
             Ok(())
@@ -270,6 +272,9 @@ fn film(
     mcp.call("quit", json!({}))?;
     server.stop()?;
     ensure!(out.join(&video).is_file(), "the client wrote no video");
+    let capture = read_json(&out.join(format!("{}.capture.json", scene.name())))?;
+    check(&capture, scene)?;
+    fs::remove_file(log)?;
     Ok(Clip {
         scene,
         description: &rail.description,
@@ -284,15 +289,35 @@ fn film(
     })
 }
 
+/// The client describes what it filmed. A setting that it ignored must not pass unnoticed.
+fn check(capture: &Value, scene: Scene) -> Result<()> {
+    let (shown, wanted) = (&capture["render_distance"], scene.rail().render_distance);
+    ensure!(
+        *shown == wanted,
+        "the client drew {shown} chunks instead of {wanted}"
+    );
+    ensure!(capture["complete"] == true, "the video is incomplete");
+    Ok(())
+}
+
 /// Connect and wait until both sides agree that the player is in the world.
-fn join(mcp: &mut Mcp, server: &mut Server, connect: &Value) -> Result<()> {
+fn join(mcp: &mut Mcp, server: &mut Server, connect: &Value, scene: Scene) -> Result<()> {
     mcp.call("connect", connect.clone())?;
     let deadline = Instant::now() + Duration::from_secs(120);
     while server.event(Duration::from_millis(100))? != Some(Event::Joined) {
         ensure!(Instant::now() < deadline, "the client did not join");
     }
-    let world = json!({"condition": "in_world", "timeout_ms": 120_000});
-    mcp.call("wait_for", world)?;
+    // A view has no corners, so ask for a square inside it. The client answers for up to 64 chunks.
+    let radius = (scene.rail().render_distance * 2 / 3).min(64);
+    // The loading screen stays for a while after the server has spawned the player.
+    for condition in [
+        json!("in_world"),
+        json!({"chunks_loaded": {"radius": radius}}),
+        json!({"screen": {"name": "Gameplay"}}),
+    ] {
+        let wait = json!({"condition": condition, "timeout_ms": 180_000});
+        mcp.call("wait_for", wait)?;
+    }
     Ok(())
 }
 
