@@ -111,6 +111,8 @@ enum Command {
     },
     /// Show the server catalog or validate and reduce a measured server result.
     Server { result: Option<PathBuf> },
+    /// Measure a local server in a fresh world and write JSON and HTML.
+    ServerRun(bench_server::Options),
     /// Generate a deterministic, fictional Windows session.
     Demo {
         #[arg(long)]
@@ -251,6 +253,7 @@ fn main() -> Result<()> {
                 b.diagnostics.len()
             );
         }
+        Command::ServerRun(options) => bench_server::run(options)?,
         Command::Server { result } => {
             if let Some(path) = result {
                 let result: ServerBenchmarkResult = serde_json::from_reader(File::open(path)?)?;

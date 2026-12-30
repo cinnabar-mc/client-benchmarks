@@ -6,7 +6,7 @@ The Cinnabar team also maintains [Unastar](https://github.com/cinnabar-mc/axolot
 
 Compare shipping Cinnabar and Perlin clients, and optionally Retail Bedrock, on one machine against local Unastar 1.26.70 over NetherNet. External frame intervals decide the result. A Cinnabar performance report can explain a slow visit without contributing a single frame to its score.
 
-**Local scaffold.** The CLI builds the scene worlds, plans visits, stages each scene on a local server, records a selected Windows or macOS process, imports external traces on three operating systems, checks evidence and writes offline reports. Operators supply clients, a pinned server, its game data and optical observations. Screenshot analysis, server load generation and public verification are pending. No live result is claimed.
+**Local scaffold.** The CLI builds the scene worlds, plans visits, stages each scene on a local server, records a selected Windows or macOS process, imports external traces on three operating systems, checks evidence and writes offline reports. Operators supply clients, a pinned server, its game data and optical observations. Screenshot analysis and public verification are pending. No live result is claimed.
 
 ## Try it
 
@@ -20,7 +20,10 @@ client-benchmarks reduce demo.cbench.zip > metrics.json
 client-benchmarks report demo.cbench.zip --out report.html
 client-benchmarks server
 client-benchmarks server examples/server-gen-101.synthetic.json
+client-benchmarks server-run --case mobs --mobs 500 --ticks 60 --out mobs-500
 ```
+
+See the [server runner](crates/bench-server/README.md) for Unastar and BDS prerequisites, parity samples and timing differences. Generation needs at least two command ticks per tile. At 20 TPS, the 101 square’s 121 tiles cap measured throughput at roughly 850 columns/s.
 
 Open the [fictional Windows RX 570 report](examples/windows-rx570.synthetic.html). Its 36 visits cover full-detail wins, a tie, an LOD comparison and a flight ladder. Expand a Cinnabar visit for stage times. Output paths must be new.
 
@@ -29,10 +32,11 @@ Open the [fictional Windows RX 570 report](examples/windows-rx570.synthetic.html
 `prepare` builds the worlds that scenes need from one seed and fixed commands. It saves each world, reopens a copy and checks the detail towers, sight lines and actor counts. It needs the pinned [Unastar](https://github.com/cinnabar-mc/axolotl-stack), the packs and definitions of the matching dedicated server, and the Java server JAR that the terrain generator reads. The repository contains none of them.
 
 ```sh
-export UNASTAR_DATA_DIR=/path/to/dedicated-server UNASTAR_JAVA_SERVER_JAR=/path/to/server.jar
-client-benchmarks prepare --worlds worlds --unastar /path/to/unastar
+export UNASTAR_SERVER=/path/to/unastar UNASTAR_BDS_DIR=/path/to/dedicated-server
+export UNASTAR_JAVA_SERVER_JAR=/path/to/server.jar
+client-benchmarks prepare --worlds worlds
 client-benchmarks plan --scenes mobs_500,tnt_1024 --out input
-client-benchmarks serve input --visit 1 --worlds worlds --unastar /path/to/unastar
+client-benchmarks serve input --visit 1 --worlds worlds
 ```
 
 `serve` restores the world for one visit, waits for the client, sets the pose, warms up and then waits for `capture`, which starts the scene and the collector together. Leave out `--scenes` to prepare the whole suite. Most worlds take seconds. The `fly_*` worlds store terrain for the fastest flight: `fly_96` has 227,929 columns, needs about 900 MB and took 25 minutes on a shared build host.
@@ -52,7 +56,7 @@ The [scene files](suites/v1/scenes) hold the confirmed `limits` of each client a
 `record` films each scene with Cinnabar for people who want to see what a benchmark shows. It never writes to a plan directory, and its videos are no measurements.
 
 ```sh
-client-benchmarks record --worlds worlds --out videos --unastar /path/to/unastar --checkout /path/to/cinnabar
+client-benchmarks record --worlds worlds --out videos --checkout /path/to/cinnabar
 ```
 
 It needs `ffmpeg` on PATH and a Cinnabar checkout with built assets, `bedrock-core`, `cinnabar-mcp` and a client built with `--features developer-control`. The client runs in a hidden window with a temporary profile, so no account appears. `videos/showcase.json` lists the clips.

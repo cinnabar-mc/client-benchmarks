@@ -444,7 +444,9 @@ fn stages_and_recordings_check_their_inputs_before_starting_anything() {
         let result = Command::new(env!("CARGO_BIN_EXE_client-benchmarks"))
             .args(args)
             .current_dir(root)
-            .env_remove("UNASTAR_DATA_DIR")
+            .env_remove("UNASTAR_SERVER")
+            .env_remove("UNASTAR_BDS_DIR")
+            .env("PATH", "")
             .env_remove("UNASTAR_JAVA_SERVER_JAR")
             .output()
             .unwrap();
@@ -454,13 +456,14 @@ fn stages_and_recordings_check_their_inputs_before_starting_anything() {
             "{args:?}: {error}"
         );
     };
+    fail(&["prepare", "--worlds", "worlds"], "set UNASTAR_SERVER");
     fail(
         &["prepare", "--worlds", "worlds", "--unastar", "missing"],
-        "supply --unastar",
+        "--unastar does not exist",
     );
     fail(
         &["prepare", "--worlds", "worlds", "--unastar", "./server"],
-        "UNASTAR_DATA_DIR",
+        "set UNASTAR_BDS_DIR",
     );
     fail(
         &["prepare", "--worlds", "worlds", "--scenes", "vista_13"],

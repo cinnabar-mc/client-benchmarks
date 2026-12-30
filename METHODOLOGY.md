@@ -56,6 +56,8 @@ The generation seed `8500081009970950196` and centered 101 × 101 fresh-region m
 
 `client-benchmarks server` prints [server.toml](suites/v1/server.toml). Pass one result JSON to validate and reduce independent measurements. Supply `implementation` (`unastar` or `bds`), `revision` (a full Unastar Git commit or a version-matched BDS release), and `hardware` (OS, CPU, logical CPUs and RAM GiB). Keep the 64-bit seed exact. Retain peak RSS in bytes, wall and summed worker CPU milliseconds, lighting, save-to-tmpfs and entity-spawning flags. Compare only identical finish lines.
 
+New `result.json` records identify the `tick_source` (`unastar_processing_mspt` or `bds_paced_interval`) and the effective `generator_mode`. BDS intervals include idle time. A false `comparable` flags degraded generator inputs or incomplete detonation. When `cpu_below_resolution` is true, the CPU counter did not advance and CPU rates are withheld. Older records may omit these fields.
+
 - `gen_101` and `gen_301` end after 10,201 and 90,601 chunks respectively. `gen_bds` is the reference generation case. Supply 7,500 parity comparisons and the number of exact matches. Report 100 × matches / 7,500, chunks per wall second and chunks per CPU second. See the [synthetic record](examples/server-gen-101.synthetic.json).
 - `stream_stored` and `stream_fresh` count streamed chunks separately. `spread_100` requires 100 players. `mobs` uses 500, 1,000 or 2,000 mobs. Both `spread_100` and `mobs` require a positive `worst_tick_ms` within the wall window.
 - `tnt_10164` measures a 22 × 21 × 22 cube. Include `worst_tick_ms` and the `tnt` object's `dimensions`, `blocks_destroyed`, `leftover_tnt` and `total_clear_ms`. Never treat leftovers as successful clearance.

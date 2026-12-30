@@ -17,10 +17,11 @@ use std::{
 /// The server binary and the game data that its terrain generator reads.
 #[derive(Args, Clone, Debug)]
 pub struct Runtime {
-    /// The Unastar binary built from the suite's pinned revision.
-    #[arg(long, value_name = "PATH", default_value = "unastar")]
-    pub unastar: PathBuf,
-    /// Dedicated server packs and definitions. Defaults to UNASTAR_DATA_DIR.
+    /// The Unastar binary built from the suite's pinned revision. Defaults to UNASTAR_SERVER, then
+    /// to PATH.
+    #[arg(long, value_name = "PATH")]
+    pub unastar: Option<PathBuf>,
+    /// Dedicated server packs and definitions. Defaults to UNASTAR_BDS_DIR.
     #[arg(long, value_name = "DIR")]
     pub game_data: Option<PathBuf>,
     /// The Java Edition server JAR that the terrain generator reads. Defaults to
@@ -38,33 +39,29 @@ pub struct Inputs {
 
 impl Runtime {
     pub fn resolve(&self) -> Result<Inputs> {
-        let given = |path: &Option<PathBuf>, variable: &str, flag: &str| {
-            let path = path
-                .clone()
-                .or_else(|| env::var_os(variable).map(Into::into));
-            let path = path.with_context(|| format!("supply {flag} or set {variable}"))?;
+        let given = |path: &Option<PathBuf>, variable: &str| {
+            let variable = || env::var_os(variable).map(PathBuf::from);
+            path.clone().or_else(variable)
+        };
+        let input = |path: &Option<PathBuf>, variable: &str, flag: &str| {
+            let path = given(path, variable)
+                .with_context(|| format!("supply {flag} or set {variable}"))?;
             existing(&path).with_context(|| format!("{flag} does not exist"))
         };
         let on_path = || {
+            let name = format!("unastar{}", env::consts::EXE_SUFFIX);
             let paths = env::var_os("PATH")?;
             env::split_paths(&paths)
-                .map(|dir| {
-                    dir.join(&self.unastar)
-                        .with_extension(env::consts::EXE_EXTENSION)
-                })
+                .map(|dir| dir.join(&name))
                 .find(|file| file.is_file())
         };
-        let server = if self.unastar.is_file() {
-            Some(self.unastar.clone())
-        } else if self.unastar.components().count() == 1 {
-            on_path()
-        } else {
-            None
-        };
+        let server = given(&self.unastar, "UNASTAR_SERVER")
+            .or_else(on_path)
+            .context("supply --unastar or set UNASTAR_SERVER")?;
         Ok(Inputs {
-            server: existing(&server.context("Unastar not found. Please supply --unastar")?)?,
-            game_data: given(&self.game_data, "UNASTAR_DATA_DIR", "--game-data")?,
-            java_jar: given(&self.java_jar, "UNASTAR_JAVA_SERVER_JAR", "--java-jar")?,
+            server: existing(&server).context("--unastar does not exist")?,
+            game_data: input(&self.game_data, "UNASTAR_BDS_DIR", "--game-data")?,
+            java_jar: input(&self.java_jar, "UNASTAR_JAVA_SERVER_JAR", "--java-jar")?,
         })
     }
 }
