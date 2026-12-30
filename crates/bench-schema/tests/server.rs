@@ -3,6 +3,10 @@ use bench_schema::*;
 fn result(case: ServerCase) -> ServerBenchmarkResult {
     let bds = case == ServerCase::GenBds;
     ServerBenchmarkResult {
+        generator_mode: None,
+        tick_source: None,
+        comparable: None,
+        cpu_below_resolution: false,
         implementation: if bds {
             ServerImplementation::Bds
         } else {
@@ -141,4 +145,37 @@ fn server_hardware_and_revisions_are_constrained() {
     sample.hardware.logical_cpus = 8;
     sample.revision = "/Users/private".into();
     assert!(sample.reduce().is_err());
+}
+
+#[test]
+fn short_streams_distinguish_unresolved_cpu_and_invalid_counters() {
+    let mut s = result(ServerCase::StreamFresh);
+    s.chunks = Some(25);
+    s.wall_ms = 4;
+    s.worst_tick_ms = None;
+    s.cpu_ms = 0;
+    assert!(s.reduce().is_err());
+    s.cpu_below_resolution = true;
+    assert_eq!(s.reduce().unwrap().chunks_per_cpu_s, None);
+    s.cpu_ms = 10;
+    assert!(s.reduce().is_err());
+}
+
+#[test]
+fn reject_wrong_timing_sources_and_comparable_fallbacks() {
+    let mut s = result(ServerCase::Mobs);
+    s.mobs = Some(500);
+    s.tick_source = Some(TickSource::BdsPacedInterval);
+    assert!(s.reduce().is_err());
+    s.tick_source = Some(TickSource::UnastarProcessingMspt);
+    for mode in [
+        GeneratorMode::UnastarStandaloneBds,
+        GeneratorMode::UnastarPlainsFallback,
+    ] {
+        s.generator_mode = Some(mode);
+        s.comparable = Some(true);
+        assert!(s.reduce().is_err());
+        s.comparable = Some(false);
+        assert!(s.reduce().is_ok());
+    }
 }

@@ -1,6 +1,6 @@
 # Privacy
 
-The CLI has no upload path. Only `doctor --probe` opens a connection, to the pinned loopback listener. Client and server processes manage their own connections.
+The CLI has no upload path. `doctor --probe` contacts the pinned loopback listener. `server-run` starts a local server and connects loopback clients for streaming. Building the probe may fetch pinned Go modules. Client and server processes manage their own connections.
 
 Keep the plan directory private. Raw CSVs, logs, screenshots, clipboard reports, worlds and server files may contain identifying data. The bundle writer builds new entries from typed values. It never archives a directory or copies raw inputs.
 
