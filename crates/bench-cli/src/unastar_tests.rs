@@ -49,11 +49,14 @@ fn server_lines_become_answers_and_events() {
         "2026-12-29T11:05:19.148524Z  WARN unastar::world::generator::runtime: No Overworld climate report supplied.",
         "2026-12-29T11:05:19.233823Z  INFO unastar::server::game: Registries loaded",
         "2026-12-29T11:05:19.233823Z  INFO unastar::server::runtime: Player joined addr=127.0.0.1:5 name=PRIVATE",
+        "2026-12-30T01:10:34.357833Z ERROR unastar::network: Connection failed: Protocol error: timed out during spawn session_id=1",
+        "2026-12-30T01:10:34.357833Z ERROR unastar::server::runtime: Handshake failed: Timeout addr=127.0.0.1:5",
     ] {
         assert_eq!(read_line(ignored), None, "{ignored}");
     }
     for failure in [
         "2026-12-29T11:05:19.2Z ERROR unastar::storage: could not write a chunk",
+        "2026-12-29T11:05:19.2Z ERROR unastar::server::runtime: A listener has shut down",
         "thread 'main' panicked at src/main.rs:1:1:",
     ] {
         assert!(matches!(read(failure), Line::Failure(_)), "{failure}");

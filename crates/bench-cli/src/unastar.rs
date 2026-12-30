@@ -154,6 +154,15 @@ fn read_line(line: &str) -> Option<Line> {
         (_, "unastar::server::game:") if text.starts_with("Player despawned") => {
             Some(Line::Event(Event::Left))
         }
+        // A connection that breaks concerns its client only. The player then despawns.
+        ("ERROR", target)
+            if ["unastar::network", "jolyne", "tokio_nethernet"]
+                .iter()
+                .any(|module| target.starts_with(module)) =>
+        {
+            None
+        }
+        ("ERROR", "unastar::server::runtime:") if text.contains(" addr=") => None,
         ("ERROR", _) => Some(Line::Failure(line.clone())),
         _ if line.contains("panicked at") => Some(Line::Failure(line.clone())),
         _ => None,

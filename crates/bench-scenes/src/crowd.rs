@@ -1,17 +1,44 @@
 //! Scenes that fill the view with actors, items or particles.
-use crate::{World, geometry::Cuboid, pack};
+use crate::{Step, World, geometry::Cuboid, pack};
 use bench_schema::Scene;
 
 /// The top of natural terrain in this seed stays below this.
 pub(crate) const SKY: i32 = 255;
 
-/// A cleared rectangle with ground whose top layer is `floor`.
+/// The sea reaches up to this layer.
+const SEA: i32 = 62;
+
+/// A cleared rectangle with ground whose top layer is `floor`. A wall keeps the sea out.
 pub(crate) fn stage(world: &mut World, x: [i32; 2], z: [i32; 2], floor: i32) {
-    let mut commands = Cuboid::new(x, [floor + 1, SKY], z).fill("air");
+    let (low, high) = (floor - 20, floor.max(SEA + 1));
+    // The four sides of a rectangle that is `by` blocks larger.
+    let sides = |by: i32, y: [i32; 2]| {
+        let ([x, x1], [z, z1]) = ([x[0] - by, x[1] + by], [z[0] - by, z[1] + by]);
+        [
+            Cuboid::new([x, x1], y, [z, z]),
+            Cuboid::new([x, x1], y, [z1, z1]),
+            Cuboid::new([x, x], y, [z, z1]),
+            Cuboid::new([x1, x1], y, [z, z1]),
+        ]
+    };
+    let mut commands: Vec<_> = sides(1, [low, high])
+        .iter()
+        .flat_map(|side| side.fill("stone"))
+        .collect();
+    commands.extend(Cuboid::new(x, [floor + 1, SKY], z).fill("air"));
     for (from, to, block) in [(20, 4, "stone"), (3, 1, "dirt"), (0, 0, "grass_block")] {
         commands.extend(Cuboid::new(x, [floor - from, floor - to], z).fill(block));
     }
-    world.step(crate::Area::blocks([x[0], z[0]], [x[1], z[1]]), commands);
+    let area = crate::Area::blocks([x[0] - 1, z[0] - 1], [x[1] + 1, z[1] + 1]);
+    world.step(area, commands);
+    // Water that leaks in crosses the edge first.
+    world.checks.push(Step {
+        area,
+        commands: sides(0, [floor + 1; 2])
+            .iter()
+            .map(Cuboid::is_air)
+            .collect(),
+    });
 }
 
 /// Where each actor stands, from the front row to the back. Each row is higher than the last, so

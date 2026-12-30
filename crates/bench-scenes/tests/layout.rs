@@ -356,6 +356,53 @@ fn glass_covers_the_view_below_the_tower_in_16_layers() {
     }
 }
 
+/// TNT in water breaks no blocks, and water changes what every other scene draws.
+#[test]
+fn stages_keep_the_sea_out() {
+    for scene in staged() {
+        let world = World::of(scene);
+        // The first check of a stage is its dry edge.
+        let edge: Vec<Vec<i32>> = world.checks[0]
+            .commands
+            .iter()
+            .map(|c| c.split(' ').skip(1).flat_map(str::parse).collect())
+            .collect();
+        let (floor, blocks) = (edge[0][1] - 1, Blocks::of(&world));
+        let least = |i: usize| edge.iter().map(|side| side[i]).min().unwrap();
+        let most = |i: usize| edge.iter().map(|side| side[i]).max().unwrap();
+        let ([x, z], [x1, z1]) = ([least(0), least(2)], [most(3), most(5)]);
+        for y in floor..=floor.max(63) {
+            for at in x - 1..=x1 + 1 {
+                for z in [z - 1, z1 + 1] {
+                    assert_ne!(
+                        blocks.at([at, y, z]),
+                        None,
+                        "{} leaks at {at} {y} {z}",
+                        scene.name()
+                    );
+                }
+            }
+            for at in z - 1..=z1 + 1 {
+                for x in [x - 1, x1 + 1] {
+                    assert_ne!(
+                        blocks.at([x, y, at]),
+                        None,
+                        "{} leaks at {x} {y} {at}",
+                        scene.name()
+                    );
+                }
+            }
+        }
+        for side in &edge {
+            let part = Cuboid {
+                min: [side[0], side[1], side[2]],
+                max: [side[3], side[4], side[5]],
+            };
+            assert!(blocks.is_air(&part), "{}: {side:?}", scene.name());
+        }
+    }
+}
+
 /// A camera inside a block shows nothing.
 #[test]
 fn cameras_never_touch_a_block() {

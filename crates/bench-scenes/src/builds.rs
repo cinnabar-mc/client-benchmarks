@@ -294,7 +294,7 @@ pub fn forest(world: &mut World) {
 pub fn base(world: &mut World) {
     let scene = Scene::DenseBase;
     let x = [664, 848];
-    let z = [-16, 128];
+    let z = [-16, 136];
     let floor = 69;
     stage(world, x, z, floor);
     world.sight(scene);
