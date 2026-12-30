@@ -260,9 +260,10 @@ pub fn forest(world: &mut World) {
     let floor = 70;
     stage(world, x, z, floor);
     world.sight(scene);
+    // Round down, because the rail descends.
     let camera = |at: i32| {
-        rail.start[1]
-            + (rail.end[1] - rail.start[1]) * (at - rail.start[2]) / (rail.end[2] - rail.start[2])
+        let ([_, y, near], [_, y1, far]) = (rail.start, rail.end);
+        y + ((y1 - y) * (at - near)).div_euclid(far - near)
     };
     let mut dice = Dice(1);
     let mut trees = vec![];

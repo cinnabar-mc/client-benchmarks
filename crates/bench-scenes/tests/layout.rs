@@ -403,19 +403,24 @@ fn stages_keep_the_sea_out() {
     }
 }
 
-/// A camera inside a block shows nothing.
+/// A camera in or right at a block shows little else.
 #[test]
-fn cameras_never_touch_a_block() {
+fn cameras_keep_clear_of_blocks() {
+    const CLEAR: f64 = 0.6;
     for scene in staged() {
         let (rail, blocks) = (scene.rail(), Blocks::of(&World::of(scene)));
         for step in 0..=600 {
             let t = f64::from(step) / 600.;
             let at = |i: usize, half: f64| {
                 let (a, b) = (f64::from(rail.start[i]), f64::from(rail.end[i]));
-                (a + (b - a) * t + half).floor() as i32
+                a + (b - a) * t + half
             };
-            let p = [at(0, 0.5), at(1, 0.), at(2, 0.5)];
-            assert_eq!(blocks.at(p), Some("air"), "{} at {p:?}", scene.name());
+            let eye = [at(0, 0.5), at(1, 0.), at(2, 0.5)];
+            let space = Cuboid {
+                min: eye.map(|v| (v - CLEAR).floor() as i32),
+                max: eye.map(|v| (v + CLEAR).floor() as i32),
+            };
+            assert!(blocks.is_air(&space), "{} at {eye:?}", scene.name());
         }
     }
 }

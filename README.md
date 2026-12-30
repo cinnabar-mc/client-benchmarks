@@ -35,7 +35,7 @@ client-benchmarks plan --scenes mobs_500,tnt_1024 --out input
 client-benchmarks serve input --visit 1 --worlds worlds --unastar /path/to/unastar
 ```
 
-`serve` restores the world for one visit, waits for the client, sets the pose, warms up and then waits for `capture`, which starts the scene and the collector together. Leave out `--scenes` to prepare the whole suite. The `fly_*` worlds store terrain for the fastest flight and are much larger than the rest.
+`serve` restores the world for one visit, waits for the client, sets the pose, warms up and then waits for `capture`, which starts the scene and the collector together. Leave out `--scenes` to prepare the whole suite. Most worlds take seconds. The `fly_*` worlds store terrain for the fastest flight: `fly_96` has 227,929 columns, needs about 900 MB and took 25 minutes on a shared build host.
 
 | Scenes | Automated | Left to the operator |
 | --- | --- | --- |
