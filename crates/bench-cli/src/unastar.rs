@@ -192,6 +192,9 @@ const AREAS: usize = 10;
 const AREA_SIDE: usize = 10;
 /// Areas that may be in memory at once. The server keeps each for five seconds after its release.
 const UNSAVED: usize = 80;
+const SAVE_POLL: Duration = Duration::from_millis(500);
+/// Between two checks while nothing else happens.
+const IDLE: Duration = Duration::from_millis(50);
 
 pub struct Server {
     child: Child,
@@ -351,7 +354,7 @@ impl Server {
         let mut free: Vec<_> = (0..AREAS).collect();
         let (mut active, mut saving) = (vec![], vec![]);
         let mut done = 0;
-        let mut last = Instant::now();
+        let (mut last, mut asked) = (Instant::now(), Instant::now());
         loop {
             // The server generates faster than it saves and keeps the rest in memory.
             let room = UNSAVED.saturating_sub(active.len() + saving.len());
@@ -374,17 +377,24 @@ impl Server {
             self.release(ready.iter().map(|(slot, _)| *slot))?;
             free.extend(ready.iter().map(|(slot, _)| *slot));
             let before = saving.len();
-            let mut kept = self.in_memory(&saving)?.into_iter();
-            saving.retain(|tile: &Area| {
-                let keep = kept.next() == Some(true);
-                done += if keep { 0 } else { tile.chunks() };
-                keep
-            });
+            // Saving takes seconds, so asking every tick would only slow the server down.
+            if asked.elapsed() >= SAVE_POLL {
+                asked = Instant::now();
+                let mut kept = self.in_memory(&saving)?.into_iter();
+                saving.retain(|tile: &Area| {
+                    let keep = kept.next() == Some(true);
+                    done += if keep { 0 } else { tile.chunks() };
+                    keep
+                });
+            }
             if saving.len() < before {
                 progress(done);
             }
             if saving.len() < before || !ready.is_empty() {
                 last = Instant::now();
+            }
+            if active.is_empty() {
+                std::thread::sleep(IDLE);
             }
             saving.extend(ready.into_iter().map(|(_, tile)| tile));
             ensure!(last.elapsed() < LOAD, "chunks did not load or save");
