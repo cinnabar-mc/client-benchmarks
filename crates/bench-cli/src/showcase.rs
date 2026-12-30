@@ -313,7 +313,7 @@ fn join(mcp: &mut Mcp, server: &mut Server, connect: &Value, scene: Scene) -> Re
     for condition in [
         json!("in_world"),
         json!({"chunks_loaded": {"radius": radius}}),
-        json!({"screen": {"name": "Gameplay"}}),
+        json!({"screen": {"name": "Hud"}}),
     ] {
         let wait = json!({"condition": condition, "timeout_ms": 180_000});
         mcp.call("wait_for", wait)?;
