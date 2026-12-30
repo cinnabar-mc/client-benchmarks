@@ -26,7 +26,7 @@ pub struct Visit {
     pub start: Vec<String>,
     /// `.mcfunction` files by name.
     pub functions: Vec<(String, String)>,
-    /// Actors that the warmup adds, as a selector and their exact number.
+    /// What the warmup adds, as a selector that matches only when it is done, and the exact number.
     pub added: Option<(&'static str, u16)>,
     /// The scene decays this many seconds after the warmup started.
     pub expires: Option<u16>,
@@ -90,7 +90,7 @@ impl Visit {
                 // Saved items would keep aging while the operator takes the census.
                 visit.functions = crate::crowd::drop_items();
                 visit.warmup = vec![format!("function {}", visit.functions[0].0)];
-                visit.added = Some(("@e[type=item]", rail.items));
+                visit.added = Some((crate::crowd::SETTLED_ITEMS, rail.items));
                 visit.expires = Some(crate::crowd::ITEM_LIFE);
             }
             Scene::Particles4000 | Scene::Particles8000 => {

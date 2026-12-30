@@ -186,6 +186,9 @@ pub fn items(world: &mut World) {
     world.pack.extend(pack::loot());
 }
 
+/// The items, once all of them lie in their places.
+pub(crate) const SETTLED_ITEMS: &str = "@e[type=item,tag=settled]";
+
 /// Items vanish this many seconds after they were dropped.
 pub(crate) const ITEM_LIFE: u16 = 300;
 
@@ -210,6 +213,8 @@ pub(crate) fn drop_items() -> Vec<(String, String)> {
     let dropped = texts.len();
     texts.extend(batches().map(|b| b.iter().map(place).collect::<String>()));
     let last = texts.len() - 1;
+    // A slow server takes longer, so mark the end instead of assuming a time.
+    texts[last] += "tag @e[type=item] add settled\n";
     let name = |i: usize| format!("bench/items_{i}");
     let queue = |(i, text): (usize, String)| {
         let ticks = if i + 1 == dropped { LAND } else { 1 };

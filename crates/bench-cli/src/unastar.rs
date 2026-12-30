@@ -125,6 +125,8 @@ pub enum Event {
     Connected,
     Joined,
     Left,
+    /// A connection ended. If its player had joined, `Left` follows.
+    Dropped,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -167,7 +169,21 @@ fn read_line(line: &str) -> Option<Line> {
         (_, "unastar::server::game:") if text.starts_with("Player despawned") => {
             Some(Line::Event(Event::Left))
         }
-        // A connection that breaks concerns its client only. The player then despawns.
+        ("ERROR", "unastar::server::runtime:") if text.starts_with("Handshake failed") => {
+            Some(Line::Event(Event::Dropped))
+        }
+        (_, "unastar::network:")
+            if [
+                "Connection failed",
+                "Client disconnected",
+                "Client closed the connection",
+            ]
+            .iter()
+            .any(|end| text.starts_with(end)) =>
+        {
+            Some(Line::Event(Event::Dropped))
+        }
+        // A connection that breaks concerns its client only.
         ("ERROR", target)
             if ["unastar::network", "jolyne", "tokio_nethernet"]
                 .iter()

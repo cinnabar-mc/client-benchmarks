@@ -1,4 +1,9 @@
-use crate::{bundle::Bundle, capture, interrupt, stage, unastar};
+use crate::{
+    bundle::Bundle,
+    capture, interrupt,
+    stage::{self, StagedRun},
+    unastar,
+};
 use anyhow::{Context, Result, ensure};
 use bench_scenes::{camera_ease, camera_set};
 use bench_schema::*;
@@ -9,7 +14,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// The operator drives the shipping build. An adapter can only describe a visit and read post-run evidence.
@@ -336,6 +341,11 @@ fn planned_slot(root: &Path, visit: u16, host: Collector) -> Result<Slot> {
 /// Start the served scene as soon as MangoHud logs its first frame. MangoHud then records alone.
 fn start_with_mangohud(root: &Path, visit: u16, folder: &Path) -> Result<()> {
     let slot = planned_slot(root, visit, Collector::Mangohud)?;
+    ensure!(
+        !slot.scene.rail().join,
+        "nobody can start a MangoHud log exactly when the client connects, so {} has no capture on Linux",
+        slot.scene.name()
+    );
     let logs = || -> Result<BTreeSet<PathBuf>> {
         let entries = fs::read_dir(folder).context("--mangohud-logs")?;
         let paths = entries.map(|entry| Ok(entry?.path()));
@@ -351,26 +361,25 @@ fn start_with_mangohud(root: &Path, visit: u16, folder: &Path) -> Result<()> {
     let before = logs()?;
     let mut told = false;
     let mut log = None;
-    let staged = stage::begin(root, slot, || {
+    let run = stage::begin(root, slot, || {
+        let new = logs()?.difference(&before).next().cloned();
         if !told {
             told = true;
+            ensure!(
+                new.is_none(),
+                "MangoHud logged before the scene was ready. Stop its log, then capture again"
+            );
             println!("Start logging in the game now, by default with Shift_L+F2.");
+        } else if let Some(path) = new {
+            log = Some((first_frame_ms(&path)?, path));
         }
-        // MangoHud creates the file with the first frame.
-        let new = logs()?.difference(&before).next().cloned();
-        log = new.map(|path| (path, Instant::now()));
         Ok(log.is_some())
     })?;
-    ensure!(
-        staged,
-        "no server is staging this visit. Run `serve`, or start the log and the scene by hand"
-    );
-    let (path, first) = log.context("no log")?;
-    let late = first.elapsed().as_millis();
-    ensure!(
-        late < stage::LATE_MS.into(),
-        "the scene started {late} ms after the log. Serve the visit again"
-    );
+    let run = run.context(
+        "no server is staging this visit. Run `serve`, or start the log and the scene by hand",
+    )?;
+    let (first, path) = log.context("no log")?;
+    run.meets(first)?;
     println!(
         "The scene runs. After {} s, copy {} to {}/{} and set wall_ms in observation.json.",
         SUITE.window_seconds,
@@ -379,6 +388,15 @@ fn start_with_mangohud(root: &Path, visit: u16, folder: &Path) -> Result<()> {
         capture_file(Collector::Mangohud)
     );
     Ok(())
+}
+
+/// When MangoHud logged its first frame, which creates the file. Every later frame changes it, so
+/// where the file system keeps no creation time, this is no earlier than the truth.
+fn first_frame_ms(log: &Path) -> Result<u64> {
+    let file = fs::metadata(log)?;
+    let times = [file.created(), file.modified()];
+    let first = times.into_iter().flatten().min();
+    Ok(stage::unix_ms(first.unwrap_or_else(SystemTime::now)))
 }
 
 #[cfg(unix)]
@@ -432,12 +450,18 @@ impl MetalLog {
     }
 }
 
+/// Call this when a recording starts. This process may have been held up since its scene did.
+fn check_start(run: Option<StagedRun>) -> Result<()> {
+    run.map_or(Ok(()), |run| run.meets(stage::now_ms()))
+}
+
 /// Follow the client's redirected output for one window and copy its complete HUD lines.
 /// `tick` gets the elapsed time, waits until the next read and returns false once the window ends.
 /// Return the length of the window.
 fn tail_metal_log(
     path: &Path,
     MetalLog { mut log, mut seen }: MetalLog,
+    run: Option<StagedRun>,
     pid: u32,
     tick: &mut dyn FnMut(Duration) -> bool,
     out: &mut impl Write,
@@ -451,6 +475,7 @@ fn tail_metal_log(
     let mut next_line = seen.len();
     let (mut kept, mut others) = (0, 0);
     let opened = Instant::now();
+    check_start(run)?;
     loop {
         interrupt::check()?;
         let more = tick(opened.elapsed());
@@ -547,11 +572,17 @@ fn aim(command: &mut Command, host: Collector, pid: u32, pending: &Path) -> Resu
     Ok(())
 }
 
-fn run_tool(mut command: Command) -> Result<Duration> {
+fn run_tool(mut command: Command, run: Option<StagedRun>) -> Result<Duration> {
     let start = Instant::now();
-    let status = command
-        .status()
+    let mut tool = command
+        .spawn()
         .context("external collector could not start")?;
+    if let Err(error) = check_start(run) {
+        let _ = tool.kill();
+        let _ = tool.wait();
+        return Err(error);
+    }
+    let status = tool.wait()?;
     let wall = start.elapsed();
     ensure!(status.success(), "collector failed");
     Ok(wall)
@@ -586,8 +617,8 @@ fn record_with(
             log = Some((MetalLog::open(path)?, File::create_new(&pending)?));
         }
     }
-    let staged = stage::begin(root, slot, || Ok(true))?;
-    if !staged {
+    let run = stage::begin(root, slot, || Ok(true))?;
+    if run.is_none() {
         println!("No server is staging this visit, so start the scene by hand.");
     }
     println!(
@@ -597,15 +628,15 @@ fn record_with(
         host.name()
     );
     let wall = match source {
-        Source::Tool(command) => run_tool(command)?,
+        Source::Tool(command) => run_tool(command, run)?,
         Source::Log { path, tick } => {
             let (log, mut out) = log.context("no log")?;
-            tail_metal_log(path, log, pid, tick, &mut out)?
+            tail_metal_log(path, log, run, pid, tick, &mut out)?
         }
     };
     interrupt::check()?;
-    if staged {
-        stage::confirm(root)?;
+    if let Some(run) = run {
+        run.confirm(root)?;
     }
     let wall = u32::try_from(wall.as_millis())?;
     let captured =
@@ -633,15 +664,22 @@ fn record_with(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use stage::{
+        Phase,
+        tests::{pretend, started},
+    };
 
     fn prepare(host: Collector) -> tempfile::TempDir {
+        prepare_scene(host, Scene::Vista12)
+    }
+    fn prepare_scene(host: Collector, scene: Scene) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let p = Plan {
             suite: SUITE.clone(),
             profile: Profile::Competitive1080,
             collector: host,
             clients: vec![Client::Cinnabar, Client::Perlin],
-            scenes: vec![Scene::Vista12],
+            scenes: vec![scene],
         };
         plan(&p, Some(&dir.path().join("input"))).unwrap();
         dir
@@ -976,22 +1014,13 @@ printf 'FrameType,MsBetweenPresents\nApplication,12\n' > "$2""#,
         }
     }
 
-    /// Write the state of a server that stages the first visit.
-    fn state(root: &Path, phase: &str, started: bool) {
-        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
-        let mut state = serde_json::json!({"visit": 1, "phase": phase, "beat_ms": now});
-        if started {
-            state["started_ms"] = now.into();
-        }
-        fs::write(root.join("server/stage.json"), state.to_string()).unwrap();
-    }
     /// Answer the start request of a capture that runs at the same time. Look at its folder first.
     fn stage_beside(
         root: &Path,
         look: impl FnOnce() + Send,
         run: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        state(root, "ready", false);
+        pretend(root, 1, Phase::Ready, false);
         std::thread::scope(|scope| {
             let stage = scope.spawn(|| {
                 let start = Instant::now();
@@ -1003,7 +1032,7 @@ printf 'FrameType,MsBetweenPresents\nApplication,12\n' > "$2""#,
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 look();
-                state(root, "running", true);
+                pretend(root, 1, Phase::Running, true);
             });
             let result = run();
             stage.join().unwrap();
@@ -1032,19 +1061,129 @@ printf 'FrameType,MsBetweenPresents\nApplication,12\n' > "$2""#,
     }
 
     #[test]
-    fn a_capture_whose_client_left_is_not_published() {
+    fn a_capture_whose_run_ended_early_is_not_published() {
         let tmp = prepare(Collector::MetalHud);
         let root = tmp.path().join("input");
         let log = tmp.path().join("game.log");
         fs::write(&log, "started\n").unwrap();
-        let run = || {
-            let lines = batch(48887, 483, "16.53");
-            let left = || state(&root, "failed", true);
-            record_steps(&root, &log, &[&|| append(&log, &lines), &left])
+        for (attempt, phase, expected) in [
+            (1, Phase::Failed, "left during the capture"),
+            (1, Phase::Loading, "did not join"),
+            // The operator already tries again.
+            (2, Phase::Warmup, "started again"),
+            (2, Phase::Running, "started again"),
+        ] {
+            let run = || {
+                let lines = batch(48887, 483, "16.53");
+                let end = || pretend(&root, attempt, phase, true);
+                record_steps(&root, &log, &[&|| append(&log, &lines), &end])
+            };
+            let error = stage_beside(&root, || (), run).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!root.join("01-cinnabar-vista_12/metal.log").exists());
+            fs::remove_file(root.join("server/start-request")).unwrap();
+        }
+    }
+
+    /// Between the handshake and the window, the system can suspend this process.
+    #[test]
+    fn a_recording_that_starts_late_fails_although_its_scene_was_on_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("game.log");
+        fs::write(&path, "started\n").unwrap();
+        let tail = |run| {
+            let mut ticks = 0;
+            let mut tick = |_| {
+                ticks += 1;
+                false
+            };
+            let log = MetalLog::open(&path).unwrap();
+            let error = tail_metal_log(&path, log, Some(run), 1, &mut tick, &mut vec![]);
+            (error.unwrap_err().to_string(), ticks)
         };
-        let error = stage_beside(&root, || (), run).unwrap_err().to_string();
-        assert!(error.contains("left during the capture"), "{error}");
-        assert!(!root.join("01-cinnabar-vista_12/metal.log").exists());
+        let (error, ticks) = tail(started(6_000));
+        assert!(error.contains("ms apart") && ticks == 0, "{error}");
+        let (error, ticks) = tail(started(0));
+        assert!(error.contains("gained no") && ticks == 1, "{error}");
+
+        let tool = |script: &str, run| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            run_tool(command, Some(run))
+        };
+        let start = Instant::now();
+        let error = tool("exec sleep 60", started(6_000))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ms apart"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(20), "it kept running");
+        tool("exit 0", started(0)).unwrap();
+    }
+
+    /// Record with MangoHud while `game` runs beside it. Then answer a start request for a while.
+    fn log_beside(root: &Path, logs: &Path, game: impl FnOnce() + Send) -> Result<()> {
+        let ended = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                game();
+                while !ended.load(std::sync::atomic::Ordering::Relaxed) {
+                    if root.join("server/start-request").exists() {
+                        return pretend(root, 1, Phase::Running, true);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let result = record(root, 1, 0, Collector::Mangohud, None, Some(logs));
+            ended.store(true, std::sync::atomic::Ordering::Relaxed);
+            result
+        })
+    }
+
+    #[test]
+    fn a_mangohud_log_from_the_warmup_never_starts_the_scene() {
+        let tmp = prepare(Collector::Mangohud);
+        let root = tmp.path().join("input");
+        let logs = tmp.path().join("logs");
+        fs::create_dir(&logs).unwrap();
+        pretend(&root, 1, Phase::Warmup, false);
+        let early = || {
+            std::thread::sleep(Duration::from_secs(1));
+            fs::write(logs.join("game.csv"), "os,cpu\n").unwrap();
+            pretend(&root, 1, Phase::Ready, false);
+        };
+        let error = log_beside(&root, &logs, early).unwrap_err().to_string();
+        assert!(error.contains("before the scene was ready"), "{error}");
+        assert!(!root.join("server/start-request").exists());
+    }
+
+    #[test]
+    fn a_join_is_refused_for_mangohud_before_anyone_connects() {
+        let tmp = prepare_scene(Collector::Mangohud, Scene::ColdJoin);
+        let root = tmp.path().join("input");
+        pretend(&root, 1, Phase::Ready, false);
+        let error = record(&root, 1, 0, Collector::Mangohud, None, Some(tmp.path()));
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("cold_join"), "{error}");
+        assert!(!root.join("server/start-request").exists());
+    }
+
+    /// The file tells when, however late this process looks.
+    #[test]
+    fn a_mangohud_log_that_began_long_before_the_scene_fails() {
+        let tmp = prepare(Collector::Mangohud);
+        let root = tmp.path().join("input");
+        let logs = tmp.path().join("logs");
+        fs::create_dir(&logs).unwrap();
+        pretend(&root, 1, Phase::Ready, false);
+        let old = || {
+            std::thread::sleep(Duration::from_secs(1));
+            let file = File::create(tmp.path().join("game.csv")).unwrap();
+            let then = SystemTime::now() - Duration::from_secs(10);
+            file.set_modified(then).unwrap();
+            fs::rename(tmp.path().join("game.csv"), logs.join("game.csv")).unwrap();
+        };
+        let error = log_beside(&root, &logs, old).unwrap_err().to_string();
+        assert!(error.contains("ms apart"), "{error}");
     }
 
     #[test]
@@ -1059,17 +1198,16 @@ printf 'FrameType,MsBetweenPresents\nApplication,12\n' > "$2""#,
         let error = capture().unwrap_err().to_string();
         assert!(error.contains("no server"), "{error}");
         let request = root.join("server/start-request");
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(300));
-                assert!(!request.exists(), "nothing is logged yet");
-                fs::write(logs.join("old_summary.csv"), "").unwrap();
-                std::thread::sleep(Duration::from_millis(100));
-                assert!(!request.exists(), "an earlier log ended");
-                fs::write(logs.join("game_2026.csv"), "os,cpu\n").unwrap();
-            });
-            stage_beside(&root, || (), capture).unwrap();
-        });
+        pretend(&root, 1, Phase::Ready, false);
+        let game = || {
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!request.exists(), "nothing is logged yet");
+            fs::write(logs.join("old_summary.csv"), "").unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!request.exists(), "an earlier log ended");
+            fs::write(logs.join("game_2026.csv"), "os,cpu\n").unwrap();
+        };
+        log_beside(&root, &logs, game).unwrap();
         let error = record(&root, 1, 0, Collector::Mangohud, None, None).unwrap_err();
         assert!(error.to_string().contains("--mangohud-logs"), "{error}");
     }

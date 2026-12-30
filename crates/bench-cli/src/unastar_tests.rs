@@ -38,9 +38,32 @@ fn server_lines_become_answers_and_events() {
             Event::Joined,
         ),
         ("game: Player despawned session_id=1", Event::Left),
+        (
+            "runtime: Handshake failed: Timeout addr=127.0.0.1:5",
+            Event::Dropped,
+        ),
     ] {
-        let line = format!("2026-12-29T11:03:08.269066Z  INFO unastar::server::{text}");
+        let level = if event == Event::Dropped {
+            "ERROR"
+        } else {
+            " INFO"
+        };
+        let line = format!("2026-12-29T11:03:08.269066Z {level} unastar::server::{text}");
         assert_eq!(read(&line), Line::Event(event));
+    }
+    for (level, text) in [
+        (
+            "ERROR",
+            "Connection failed: Protocol error: timed out during spawn session_id=1",
+        ),
+        (
+            " INFO",
+            "Client disconnected session_id=1 reason=Disconnected message=\"\"",
+        ),
+        (" INFO", "Client closed the connection session_id=1"),
+    ] {
+        let line = format!("2026-12-30T01:10:34.357833Z {level} unastar::network: {text}");
+        assert_eq!(read(&line), Line::Event(Event::Dropped));
     }
     for ignored in [
         "",
@@ -49,8 +72,7 @@ fn server_lines_become_answers_and_events() {
         "2026-12-29T11:05:19.148524Z  WARN unastar::world::generator::runtime: No Overworld climate report supplied.",
         "2026-12-29T11:05:19.233823Z  INFO unastar::server::game: Registries loaded",
         "2026-12-29T11:05:19.233823Z  INFO unastar::server::runtime: Player joined addr=127.0.0.1:5 name=PRIVATE",
-        "2026-12-30T01:10:34.357833Z ERROR unastar::network: Connection failed: Protocol error: timed out during spawn session_id=1",
-        "2026-12-30T01:10:34.357833Z ERROR unastar::server::runtime: Handshake failed: Timeout addr=127.0.0.1:5",
+        "2026-12-30T01:10:34.357833Z ERROR unastar::network: Send failed (immediate): Closed session_id=1",
     ] {
         assert_eq!(read_line(ignored), None, "{ignored}");
     }
@@ -111,7 +133,7 @@ fn every_visit_gets_an_offline_loopback_config_with_its_own_spawn() {
 pub mod fake {
     use super::*;
 
-    /// Answers every command. `testforblocks` can fail a few times first, as while chunks load.
+    /// Answers every command. Tests can fail a few times first, as while chunks or actors load.
     pub const SERVER: &str = r#"#!/bin/sh
 echo "t INFO unastar::server::runtime: Server ready, entering tick loop"
 mkdir -p worlds/default/db
@@ -120,12 +142,17 @@ echo log > worlds/default/db/LOG
 trap 'kill $! 2>/dev/null' EXIT
 tests=0
 if [ -n "$FAKE_CONNECT" ]; then
-  # A client that connects whenever this file appears. A killed server runs no trap, so look for it.
+  # A client that connects whenever this file appears. It says how the join goes, by default well.
+  # A killed server runs no trap, so look for it.
   (while kill -0 $$ 2>/dev/null; do
      if [ -e "$FAKE_CONNECT" ]; then
-       rm "$FAKE_CONNECT"
+       how=$(cat "$FAKE_CONNECT"); rm "$FAKE_CONNECT"
        echo "t INFO unastar::server::runtime: Connection accepted addr=x"
-       echo "t INFO unastar::server::game: Player spawned as ECS entity"
+       case "$how" in
+         refused) echo "t ERROR unastar::server::runtime: Handshake failed: Timeout addr=x";;
+         silent) ;;
+         *) echo "t INFO unastar::server::game: Player spawned as ECS entity";;
+       esac
      fi
      if [ -e "$FAKE_CONNECT.leave" ]; then
        rm "$FAKE_CONNECT.leave"
@@ -145,14 +172,18 @@ while read -r line; do
       echo "t INFO console: commands.ok"
       sleep "${line##* }"
       echo "t INFO unastar::server::game: Player despawned session_id=1";;
-    slow*) sleep 2; echo "t INFO console: commands.ok";;
+    slow*) sleep 6; echo "t INFO console: commands.ok";;
     testforblocks*)
       tests=$((tests + 1))
       if [ $tests -le "${FAKE_LOADING:-0}" ]; then echo "t ERROR console: commands.generic.outOfWorld"
       else echo "t INFO console: commands.compare.success"; fi;;
     # A released chunk leaves the memory at once.
     testforblock\ *\ 310\ *) echo "t ERROR console: commands.testforblock.outOfWorld";;
-    "scoreboard players test"*) echo "t INFO console: commands.scoreboard.players.test.success";;
+    "scoreboard players test"*)
+      tests=$((tests + 1))
+      if [ $tests -le "${FAKE_LOADING:-0}" ]; then
+        echo "t ERROR console: commands.scoreboard.players.test.failed"
+      else echo "t INFO console: commands.scoreboard.players.test.success"; fi;;
     bad*) echo "t ERROR console: commands.generic.unknown";;
     crash*) echo "t ERROR unastar::storage: disk full";;
     die*) exit 1;;
@@ -237,6 +268,18 @@ fn a_killed_fake_server_leaves_no_process_behind() {
         assert!(start.elapsed() < Duration::from_secs(5), "still running");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tally_waits_until_the_actors_are_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = fake::start(dir.path(), 3);
+    server.tally("@e[tag=settled]", 5).unwrap();
+    server.stop().unwrap();
+    let commands = fs::read_to_string(dir.path().join("commands.txt")).unwrap();
+    let test = "scoreboard players test actors bench 5 5";
+    assert_eq!(commands.lines().filter(|line| *line == test).count(), 4);
 }
 
 #[cfg(unix)]

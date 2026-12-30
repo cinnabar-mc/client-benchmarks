@@ -597,41 +597,47 @@ fn an_interrupted_build_stops_its_server_and_removes_its_folders() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_starts_a_served_scene_with_a_new_mangohud_log() {
+    use std::{io::BufRead, thread::sleep, time::Duration};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     setup(root, Collector::Mangohud);
     fs::create_dir(root.join("logs")).unwrap();
     let enter = |phase: &str| {
         let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
-        let state = json!({"visit": 1, "phase": phase, "beat_ms": now, "started_ms": now});
-        fs::write(root.join("input/server/stage.json"), state.to_string()).unwrap();
+        let state = json!({
+            "attempt": 1, "visit": 1, "phase": phase, "beat_ms": now, "started_ms": now,
+        });
+        // In place, as replacing a file can wait for the disk.
+        let mut file = fs::File::options();
+        file.create(true).truncate(false).write(true);
+        let mut file = file.open(root.join("input/server/stage.json")).unwrap();
+        write!(file, "{state:<160}").unwrap();
     };
     enter("ready");
-    let args = [
-        "capture",
-        "input",
-        "--visit",
-        "1",
-        "--mangohud-logs",
-        "logs",
-    ];
-    let capture = std::thread::scope(|scope| {
-        let capture = scope.spawn(|| run(root, &args));
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        fs::write(root.join("logs/game.csv"), "os,cpu\n").unwrap();
-        let request = root.join("input/server/start-request");
-        for _ in 0..200 {
-            if request.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+    let mut capture = Command::new(env!("CARGO_BIN_EXE_client-benchmarks"))
+        .args(["capture", "input", "--visit", "1"])
+        .args(["--mangohud-logs", "logs"])
+        .current_dir(root)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = std::io::BufReader::new(capture.stdout.take().unwrap());
+    let mut text = String::new();
+    output.read_line(&mut text).unwrap();
+    assert!(text.contains("Start logging"), "{text}");
+    let request = root.join("input/server/start-request");
+    assert!(!request.exists());
+    fs::write(root.join("logs/game.csv"), "os,cpu\n").unwrap();
+    for _ in 0..500 {
+        if request.exists() {
+            break;
         }
-        assert!(request.exists());
-        enter("running");
-        capture.join().unwrap()
-    });
-    let text = String::from_utf8(capture.stdout).unwrap();
-    assert!(capture.status.success(), "{text}");
+        sleep(Duration::from_millis(10));
+    }
+    assert!(request.exists());
+    enter("running");
+    output.read_to_string(&mut text).unwrap();
+    assert!(capture.wait().unwrap().success(), "{text}");
     assert!(
         text.contains("game.csv") && text.contains("mangohud.csv"),
         "{text}"

@@ -332,7 +332,7 @@ fn items_are_dropped_and_placed_early_in_the_warmup() {
 
     let visit = Visit::of(Scene::Items1024, None, 60);
     assert_eq!(visit.warmup, ["function bench/items_0"]);
-    let (mut tick, mut dropped, mut placed) = (0, vec![], vec![]);
+    let (mut tick, mut dropped, mut placed, mut settled) = (0, vec![], vec![], None);
     let mut next = Some("bench/items_0".to_owned());
     while let Some(name) = next.take() {
         let (_, text) = visit.functions.iter().find(|(n, _)| *n == name).unwrap();
@@ -342,6 +342,10 @@ fn items_are_dropped_and_placed_early_in_the_warmup() {
             match words[0] {
                 "loot" => dropped.push((tick, place(2))),
                 "tp" => placed.push((tick, place(2))),
+                _ if line == "tag @e[type=item] add settled" => {
+                    assert!(settled.is_none(), "marked twice");
+                    settled = Some(placed.len());
+                }
                 "schedule" => {
                     tick += words[4].parse::<u32>().unwrap();
                     next = Some(words[3].to_owned());
@@ -362,7 +366,9 @@ fn items_are_dropped_and_placed_early_in_the_warmup() {
         "an item was still moving"
     );
     assert!(tick < 5 * 20, "{tick} ticks");
-    assert_eq!(visit.added, Some(("@e[type=item]", 1024)));
+    // Until the mark at the very end, the count finds nothing.
+    assert_eq!(settled, Some(1024));
+    assert_eq!(visit.added, Some(("@e[type=item,tag=settled]", 1024)));
     assert_eq!(visit.expires, Some(300));
 }
 

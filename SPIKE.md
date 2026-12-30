@@ -59,7 +59,7 @@ Use [MangoHud](https://github.com/flightlessmango/MangoHud) on Wayland with `MAN
 client-benchmarks capture input --visit 1 --mangohud-logs /path/to/private/logs
 ```
 
-It waits for the warmup and asks for the logging key, by default Shift_L+F2. The scene starts as soon as MangoHud creates its log, which it does with the first frame. Put that per-frame CSV in the visit's `mangohud.csv` and supply measured `wall_ms`. Discard it if `serve` fails. Preserve the original `os,cpu,gpu,…` header, system information row and frame header. Aggregate logs are unsuitable.
+It waits for the warmup and asks for the logging key, by default Shift_L+F2. The scene starts as soon as MangoHud creates its log, which it does with the first frame. It refuses a log that began earlier: stop that log, then capture again. `cold_join` and `warm_join` have no capture on Linux yet, because nobody can start the log exactly when the client connects. Put that per-frame CSV in the visit's `mangohud.csv` and supply measured `wall_ms`. Discard it if `serve` fails. Preserve the original `os,cpu,gpu,…` header, system information row and frame header. Aggregate logs are unsuitable.
 
 ## Complete the observations
 

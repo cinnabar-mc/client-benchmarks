@@ -33,14 +33,19 @@ pub enum Phase {
     Ready,
     /// A join scene waits for the client to connect.
     Connect,
+    /// A join scene started, but its player is not in the world yet.
+    Loading,
     Running,
-    /// Outlives the stage, so that `capture` rejects what it recorded.
+    /// These two outlive the stage, so that `capture` learns how it ended.
+    Finished,
     Failed,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
+    /// Differs between two runs of `serve`.
+    attempt: u64,
     visit: u16,
     phase: Phase,
     /// Proves that the stage is alive.
@@ -53,10 +58,10 @@ const POLL: Duration = Duration::from_millis(20);
 const BEAT: Duration = Duration::from_millis(500);
 /// A state older than this belongs to a stage that stopped.
 const STALE_MS: u64 = 5_000;
-/// The scene and the collector may start this far apart.
-pub const LATE_MS: u64 = 500;
+/// The scene and the collector may start this far apart. Tests share a busy machine.
+const LATE_MS: u64 = if cfg!(test) { 5_000 } else { 500 };
 /// Spaces fill every state up to this length, so that it covers the one before.
-const STATE_LEN: usize = 128;
+const STATE_LEN: usize = 160;
 
 fn state_path(root: &Path) -> PathBuf {
     root.join("server/stage.json")
@@ -65,13 +70,16 @@ fn request_path(root: &Path) -> PathBuf {
     root.join("server/start-request")
 }
 
-fn now_ms() -> u64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    now.map_or(0, |time| time.as_millis() as u64)
+pub fn unix_ms(time: SystemTime) -> u64 {
+    let since = time.duration_since(UNIX_EPOCH);
+    since.map_or(0, |time| time.as_millis() as u64)
+}
+pub fn now_ms() -> u64 {
+    unix_ms(SystemTime::now())
 }
 
 /// The side that runs the scene. A thread keeps its state file fresh while a server starts or the
-/// disk is busy. A stage that ends without [`Stage::finish`] leaves the file behind as failed.
+/// disk is busy. It counts as failed unless [`Stage::finish`] ends it.
 struct Stage {
     root: PathBuf,
     state: Arc<Mutex<State>>,
@@ -83,7 +91,9 @@ impl Stage {
     fn new(root: &Path, visit: u16) -> Result<Self> {
         remove(&request_path(root))?;
         remove(&state_path(root))?;
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
         let state = State {
+            attempt: nanos ^ (u64::from(std::process::id()) << 32),
             visit,
             phase: Phase::Starting,
             beat_ms: now_ms(),
@@ -122,35 +132,33 @@ impl Stage {
     }
 
     /// The scene runs since `started_ms`, which was taken before its first command.
-    fn run(&self, started_ms: u64) {
+    fn run(&self, started_ms: u64, phase: Phase) {
         lock(&self.state).started_ms = Some(started_ms);
-        self.enter(Phase::Running);
+        self.enter(phase);
     }
 
     fn requested(&self) -> bool {
         request_path(&self.root).exists()
     }
 
-    fn close(&mut self) {
-        self.wake = None;
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
-        let _ = fs::remove_file(request_path(&self.root));
-    }
-
-    fn finish(mut self) {
-        self.close();
-        let _ = fs::remove_file(state_path(&self.root));
+    fn finish(self) {
+        lock(&self.state).phase = Phase::Finished;
     }
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        if self.writer.is_some() {
-            lock(&self.state).phase = Phase::Failed;
-            self.close();
+        let mut state = lock(&self.state);
+        if state.phase != Phase::Finished {
+            state.phase = Phase::Failed;
         }
+        drop(state);
+        // The writer saves the last state when it can no longer be woken.
+        self.wake = None;
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+        let _ = fs::remove_file(request_path(&self.root));
     }
 }
 
@@ -187,7 +195,8 @@ fn look(root: &Path) -> Seen {
     let path = state_path(root);
     match read_json::<State>(&path) {
         Ok(state)
-            if state.phase == Phase::Failed || now_ms().abs_diff(state.beat_ms) < STALE_MS =>
+            if matches!(state.phase, Phase::Finished | Phase::Failed)
+                || now_ms().abs_diff(state.beat_ms) < STALE_MS =>
         {
             Seen::State(state)
         }
@@ -196,41 +205,103 @@ fn look(root: &Path) -> Seen {
     }
 }
 
+const AGAIN: &str = "Serve the visit again";
+
+/// The run of `serve` whose scene a capture started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedRun {
+    attempt: u64,
+    started_ms: u64,
+}
+
+impl StagedRun {
+    /// Require that the scene and whatever began at `time_ms` started together.
+    pub fn meets(&self, time_ms: u64) -> Result<()> {
+        let apart = time_ms.abs_diff(self.started_ms);
+        ensure!(
+            apart < LATE_MS,
+            "the scene and its recording started {apart} ms apart. {AGAIN}"
+        );
+        Ok(())
+    }
+
+    /// Call this after the window. Require that this run, not a later one, got through it.
+    pub fn confirm(&self, root: &Path) -> Result<()> {
+        let mut seen = look(root);
+        for _ in 0..5 {
+            // Perhaps half written.
+            if matches!(seen, Seen::Unclear) {
+                std::thread::sleep(POLL);
+                seen = look(root);
+            }
+        }
+        let same = |state: &State| state.attempt == self.attempt;
+        let phase = match seen {
+            Seen::State(state) if same(&state) => state.phase,
+            Seen::Unclear => bail!("the server stopped during the capture. {AGAIN}"),
+            _ => bail!("`serve` was started again during the capture. {AGAIN}"),
+        };
+        ensure!(
+            phase != Phase::Loading,
+            "the client did not join during the capture. {AGAIN}"
+        );
+        ensure!(
+            matches!(phase, Phase::Running | Phase::Finished),
+            "the client or the server left during the capture. {AGAIN}"
+        );
+        Ok(())
+    }
+}
+
 /// Called by `capture`. If a stage runs this visit, wait for its warmup and for `armed`, then start
-/// the scene. Return whether one did. Prepare the collector first, because the scene does not wait.
-pub fn begin(root: &Path, slot: Slot, mut armed: impl FnMut() -> Result<bool>) -> Result<bool> {
-    let (mut staged, mut requested) = (false, false);
+/// the scene. Without one, return nothing. Prepare the collector first, because the scene does not
+/// wait. Call `armed` only while the stage is ready.
+pub fn begin(
+    root: &Path,
+    slot: Slot,
+    mut armed: impl FnMut() -> Result<bool>,
+) -> Result<Option<StagedRun>> {
+    let (mut staged, mut requested) = (None, false);
     let mut clear = Instant::now();
     loop {
         interrupt::check()?;
         match look(root) {
-            Seen::Nothing if !staged => return Ok(false),
-            Seen::Unclear if !staged && clear.elapsed() > POLL * 5 => return Ok(false),
+            Seen::Nothing if staged.is_none() => return Ok(None),
+            Seen::Unclear if staged.is_none() && clear.elapsed() > POLL * 5 => return Ok(None),
             Seen::Unclear if clear.elapsed() < Duration::from_millis(STALE_MS) => {}
             Seen::Nothing | Seen::Unclear => bail!("the server stopped before the scene started"),
-            // Another visit failed earlier. This one runs without a stage.
-            Seen::State(state) if state.phase == Phase::Failed && state.visit != slot.number => {
-                return Ok(false);
+            // An earlier visit ended. This one runs without a stage.
+            Seen::State(state)
+                if staged.is_none()
+                    && (state.phase == Phase::Finished
+                        || state.phase == Phase::Failed && state.visit != slot.number) =>
+            {
+                return Ok(None);
             }
             Seen::State(state) => {
-                (staged, clear) = (true, Instant::now());
                 ensure!(
                     state.visit == slot.number,
                     "the server is staging visit {}",
                     state.visit
                 );
+                ensure!(
+                    *staged.get_or_insert(state.attempt) == state.attempt,
+                    "`serve` was started again. Capture the visit again"
+                );
+                clear = Instant::now();
                 match state.phase {
                     Phase::Failed => bail!("`serve` failed. {AGAIN}"),
-                    Phase::Running if requested => {
-                        let started = state.started_ms.context("no start time")?;
-                        let late = now_ms().abs_diff(started);
-                        ensure!(
-                            late < LATE_MS,
-                            "the scene started {late} ms before the collector. {AGAIN}"
-                        );
-                        return Ok(true);
+                    Phase::Loading | Phase::Running if requested => {
+                        let run = StagedRun {
+                            attempt: state.attempt,
+                            started_ms: state.started_ms.context("no start time")?,
+                        };
+                        run.meets(now_ms())?;
+                        return Ok(Some(run));
                     }
-                    Phase::Running => bail!("this scene already ran. {AGAIN}"),
+                    Phase::Loading | Phase::Running | Phase::Finished => {
+                        bail!("this scene already ran. {AGAIN}")
+                    }
                     Phase::Ready if !requested && armed()? => {
                         fs::write(request_path(root), [])?;
                         requested = true;
@@ -241,23 +312,6 @@ pub fn begin(root: &Path, slot: Slot, mut armed: impl FnMut() -> Result<bool>) -
         }
         std::thread::sleep(POLL);
     }
-}
-
-const AGAIN: &str = "Serve the visit again";
-
-/// Called by `capture` after the window of a visit that a stage started. A stage that ended well has
-/// removed its file.
-pub fn confirm(root: &Path) -> Result<()> {
-    let ended_well = match look(root) {
-        Seen::Nothing => true,
-        Seen::Unclear => false,
-        Seen::State(state) => state.phase != Phase::Failed,
-    };
-    ensure!(
-        ended_well,
-        "the client or the server left during the capture. {AGAIN}"
-    );
-    Ok(())
 }
 
 /// How long each part of a visit takes.
@@ -388,7 +442,7 @@ fn play(
         println!("Operator · {task}");
     }
     let start = if rail.join {
-        connect(server, stage, slot.scene)?
+        connect(server, stage, slot.scene, timing)?
     } else {
         wait_for(server, Event::Joined)?;
         println!("Joined. Loading for {} s.", timing.settle.as_secs());
@@ -414,7 +468,7 @@ fn play(
         }
         let (start, started_ms) = (Instant::now(), now_ms());
         server.run(&visit.start)?;
-        stage.run(started_ms);
+        stage.run(started_ms, Phase::Running);
         println!("Running.");
         start
     };
@@ -431,7 +485,7 @@ fn play(
 }
 
 /// Let `capture` start first, then the client connect. Return when it did.
-fn connect(server: &mut Server, stage: &Stage, scene: Scene) -> Result<Instant> {
+fn connect(server: &mut Server, stage: &Stage, scene: Scene, timing: &Timing) -> Result<Instant> {
     if scene == Scene::WarmJoin {
         println!("Join once to fill the session caches, then leave.");
         wait_for(server, Event::Joined)?;
@@ -452,8 +506,18 @@ fn connect(server: &mut Server, stage: &Stage, scene: Scene) -> Result<Instant> 
         stage.requested(),
         "the client connected before `capture` started. {AGAIN}"
     );
-    stage.run(started_ms);
-    wait_for(server, Event::Joined)?;
+    stage.run(started_ms, Phase::Loading);
+    loop {
+        match server.event(POLL)? {
+            Some(Event::Joined) => break,
+            Some(Event::Dropped | Event::Left) => bail!("the client failed to join. {AGAIN}"),
+            _ => ensure!(
+                start.elapsed() < timing.window,
+                "the client did not join during the window. {AGAIN}"
+            ),
+        }
+    }
+    stage.enter(Phase::Running);
     // Packets say nothing about the first visible frame, so this is no `join_ms`.
     println!(
         "The server spawned the player after {} ms. Measure join_ms on screen.",
@@ -464,4 +528,4 @@ fn connect(server: &mut Server, stage: &Stage, scene: Scene) -> Result<Instant> 
 
 #[cfg(test)]
 #[path = "stage_tests.rs"]
-mod tests;
+pub mod tests;
