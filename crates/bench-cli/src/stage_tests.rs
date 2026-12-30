@@ -65,6 +65,20 @@ fn a_capture_refuses_another_visit_or_a_scene_that_already_ran() {
 }
 
 #[test]
+fn a_state_overwrites_the_last_one_because_replacing_a_file_can_wait_for_the_disk() {
+    let dir = root();
+    let mut stage = Stage::new(dir.path(), 3).unwrap();
+    let mut file = File::open(state_path(dir.path())).unwrap();
+    // The second one is shorter.
+    for phase in [Phase::Connect, Phase::Ready] {
+        stage.enter(phase).unwrap();
+        file.rewind().unwrap();
+        let state: State = serde_json::from_reader(&file).unwrap();
+        assert_eq!(state.phase, phase);
+    }
+}
+
+#[test]
 fn a_new_stage_forgets_an_old_request() {
     let dir = root();
     fs::write(request_path(dir.path()), []).unwrap();

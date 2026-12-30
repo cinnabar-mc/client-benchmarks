@@ -9,7 +9,8 @@ use bench_scenes::Visit;
 use bench_schema::{SUITE, Scene, Slot};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    fs::{self, File},
+    io::{Seek, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -40,6 +41,8 @@ const POLL: Duration = Duration::from_millis(20);
 const BEAT: Duration = Duration::from_millis(500);
 /// A state older than this belongs to a stage that stopped.
 const STALE_MS: u64 = 5_000;
+/// Spaces fill every state up to this length, so that it covers the one before.
+const STATE_LEN: usize = 96;
 
 fn state_path(root: &Path) -> PathBuf {
     root.join("server/stage.json")
@@ -56,6 +59,7 @@ fn now_ms() -> u64 {
 /// The side that runs the scene.
 struct Stage<'a> {
     root: &'a Path,
+    file: File,
     visit: u16,
     phase: Phase,
     written: Option<Instant>,
@@ -64,8 +68,10 @@ struct Stage<'a> {
 impl<'a> Stage<'a> {
     fn new(root: &'a Path, visit: u16) -> Result<Self> {
         remove(&request_path(root))?;
+        remove(&state_path(root))?;
         let mut stage = Self {
             root,
+            file: File::create_new(state_path(root))?,
             visit,
             phase: Phase::Joining,
             written: None,
@@ -80,7 +86,8 @@ impl<'a> Stage<'a> {
         self.beat()
     }
 
-    /// Refresh the state file when it is due. A reader never sees half a file.
+    /// Refresh the state file when it is due. Write in place, because a file system may flush a
+    /// file that replaces another, and a busy disk then holds up the scene for seconds.
     fn beat(&mut self) -> Result<()> {
         if self.written.is_some_and(|at| at.elapsed() < BEAT) {
             return Ok(());
@@ -90,13 +97,12 @@ impl<'a> Stage<'a> {
             phase: self.phase,
             beat_ms: now_ms(),
         };
-        let path = state_path(self.root);
-        let next = path.with_extension("next");
-        fs::write(&next, serde_json::to_vec(&state)?)?;
-        // Windows refuses to replace a file while `capture` reads it, so try again next time.
-        if fs::rename(&next, &path).is_ok() {
-            self.written = Some(Instant::now());
-        }
+        let mut text = serde_json::to_vec(&state)?;
+        ensure!(text.len() <= STATE_LEN, "the state is too long");
+        text.resize(STATE_LEN, b' ');
+        self.file.rewind()?;
+        self.file.write_all(&text)?;
+        self.written = Some(Instant::now());
         Ok(())
     }
 
@@ -126,7 +132,7 @@ pub fn begin(root: &Path, slot: Slot) -> Result<bool> {
         let state: State = read_json(&state_path(root)).ok()?;
         (now_ms().abs_diff(state.beat_ms) < STALE_MS).then_some(state)
     };
-    // The file can be missing for a moment while it is replaced.
+    // A read can meet a half-written state, which does not parse.
     let Some(mut state) = read().or_else(|| {
         std::thread::sleep(POLL * 5);
         read()
