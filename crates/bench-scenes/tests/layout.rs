@@ -305,11 +305,7 @@ fn crowds_match_their_specification() {
         (200, 200, 200)
     );
     assert_eq!(summons(Scene::Mobs500).len(), 500);
-    for (scene, count) in [
-        (Scene::Mobs500, 500),
-        (Scene::Armor200, 200),
-        (Scene::Items1024, 1024),
-    ] {
+    for (scene, count) in [(Scene::Mobs500, 500), (Scene::Armor200, 200)] {
         assert_eq!(World::of(scene).counts[0].expected, count);
     }
 }
@@ -324,6 +320,50 @@ fn items_lie_apart_in_view() {
     for row in places.windows(2).filter(|w| w[0][2] == w[1][2]) {
         assert_eq!(row[1][0] - row[0][0], 1.);
     }
+}
+
+/// A saved item keeps aging, so the visit has to drop them all.
+#[test]
+fn items_are_dropped_and_placed_early_in_the_warmup() {
+    let world = World::of(Scene::Items1024);
+    let saved = world.build.iter().flat_map(|step| &step.commands);
+    assert_eq!(saved.filter(|c| c.starts_with("loot")).count(), 0);
+    assert!(world.counts.is_empty());
+
+    let visit = Visit::of(Scene::Items1024, None, 60);
+    assert_eq!(visit.warmup, ["function bench/items_0"]);
+    let (mut tick, mut dropped, mut placed) = (0, vec![], vec![]);
+    let mut next = Some("bench/items_0".to_owned());
+    while let Some(name) = next.take() {
+        let (_, text) = visit.functions.iter().find(|(n, _)| *n == name).unwrap();
+        for line in text.lines() {
+            let words: Vec<_> = line.split(' ').collect();
+            let place = |i: usize| words[i..i + 3].join(" ");
+            match words[0] {
+                "loot" => dropped.push((tick, place(2))),
+                "tp" => placed.push((tick, place(2))),
+                "schedule" => {
+                    tick += words[4].parse::<u32>().unwrap();
+                    next = Some(words[3].to_owned());
+                }
+                _ => assert_eq!(words[0], "tag"),
+            }
+        }
+    }
+    let wanted: Vec<_> = layout::lying()
+        .iter()
+        .map(|[x, y, z]| format!("{x:.2} {y} {z:.2}"))
+        .collect();
+    let places = |all: &[(u32, String)]| all.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>();
+    assert_eq!(places(&dropped), wanted);
+    assert_eq!(places(&placed), wanted);
+    assert!(
+        dropped.iter().zip(&placed).all(|(a, b)| b.0 >= a.0 + 40),
+        "an item was still moving"
+    );
+    assert!(tick < 5 * 20, "{tick} ticks");
+    assert_eq!(visit.added, Some(("@e[type=item]", 1024)));
+    assert_eq!(visit.expires, Some(300));
 }
 
 #[test]
@@ -574,19 +614,25 @@ fn tnt_primes_the_whole_array_at_the_start_of_the_window() {
     let visit = Visit::of(Scene::Tnt1024, None, 60);
     assert_eq!(visit.start, ["function bench/fuse"]);
     assert!(visit.warmup.is_empty());
-    let summons: HashSet<_> = visit.functions[0]
-        .1
-        .lines()
-        .filter(|line| line.starts_with("summon tnt "))
+    let text = &visit.functions[0].1;
+    let summons = text.lines().filter_map(|c| c.strip_prefix("summon tnt "));
+    let mut primed: Vec<_> = summons
+        .map(|at| at.split(' ').map(|v| v.parse::<f64>().unwrap()).collect())
+        .collect::<Vec<Vec<_>>>();
+    // The middle of each block that the function removes, on both sides of z = 0.
+    let cleared = text.lines().filter_map(parse);
+    let mut blocks: Vec<_> = cleared
+        .flat_map(|(part, _)| points(&part).collect::<Vec<_>>())
+        .map(|[x, y, z]| vec![f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5])
         .collect();
-    assert_eq!(summons.len(), 16 * 8 * 8);
+    let order = |a: &Vec<f64>, b: &Vec<f64>| a.partial_cmp(b).unwrap();
+    primed.sort_by(order);
+    blocks.sort_by(order);
+    assert_eq!(primed.len(), 16 * 8 * 8);
+    assert!(primed[0][2] < 0.);
+    assert_eq!(primed, blocks);
     let view = View::of(Scene::Tnt1024);
-    for summon in summons {
-        let p: Vec<f64> = summon
-            .split(' ')
-            .skip(2)
-            .map(|v| v.parse().unwrap())
-            .collect();
+    for p in primed {
         assert!(view.distance([p[0], p[1], p[2]]) <= 48.);
     }
 }

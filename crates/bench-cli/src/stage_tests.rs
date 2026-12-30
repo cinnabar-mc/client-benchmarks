@@ -9,6 +9,20 @@ fn slot(number: u16) -> Slot {
         scene: Scene::Overdraw,
     }
 }
+/// `capture` with a collector that is ready.
+fn begin(root: &Path, slot: Slot) -> Result<bool> {
+    super::begin(root, slot, || Ok(true))
+}
+fn until(what: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !what() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(POLL);
+    }
+}
+fn phase(root: &Path) -> Option<Phase> {
+    Some(read_json::<State>(&state_path(root)).ok()?.phase)
+}
 fn root() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("server")).unwrap();
@@ -24,6 +38,7 @@ fn a_capture_without_a_stage_starts_at_once() {
         visit: 1,
         phase: Phase::Ready,
         beat_ms: now_ms() - 60_000,
+        started_ms: None,
     };
     fs::write(state_path(dir.path()), serde_json::to_vec(&old).unwrap()).unwrap();
     assert!(!begin(dir.path(), slot(1)).unwrap());
@@ -33,73 +48,110 @@ fn a_capture_without_a_stage_starts_at_once() {
 #[test]
 fn a_capture_waits_for_the_warmup_and_starts_the_scene() {
     let dir = root();
-    let mut stage = Stage::new(dir.path(), 3).unwrap();
-    stage.enter(Phase::Warmup).unwrap();
+    let stage = Stage::new(dir.path(), 3).unwrap();
     std::thread::scope(|scope| {
         let capture = scope.spawn(|| begin(dir.path(), slot(3)));
-        std::thread::sleep(POLL * 10);
-        assert!(!stage.requested(), "the warmup was cut short");
-        stage.enter(Phase::Ready).unwrap();
-        let start = Instant::now();
-        while !stage.requested() {
-            assert!(start.elapsed() < Duration::from_secs(10));
-            std::thread::sleep(POLL);
+        for early in [Phase::Joining, Phase::Warmup] {
+            std::thread::sleep(POLL * 10);
+            assert!(!capture.is_finished() && !stage.requested(), "{early:?}");
+            stage.enter(early);
         }
+        stage.enter(Phase::Ready);
+        until(|| stage.requested());
         assert!(!capture.is_finished(), "the collector ran before the scene");
-        stage.enter(Phase::Running).unwrap();
+        stage.run(now_ms());
         assert!(capture.join().unwrap().unwrap());
     });
-    drop(stage);
+    confirm(dir.path()).unwrap();
+    stage.finish();
+    confirm(dir.path()).unwrap();
     assert_eq!(fs::read_dir(dir.path().join("server")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_capture_waits_for_its_collector_before_it_starts_the_scene() {
+    let dir = root();
+    let stage = Stage::new(dir.path(), 3).unwrap();
+    stage.enter(Phase::Ready);
+    let ready = dir.path().join("ready");
+    std::thread::scope(|scope| {
+        let capture = scope.spawn(|| super::begin(dir.path(), slot(3), || Ok(ready.try_exists()?)));
+        std::thread::sleep(POLL * 10);
+        assert!(!stage.requested());
+        fs::write(&ready, "").unwrap();
+        until(|| stage.requested());
+        stage.run(now_ms());
+        assert!(capture.join().unwrap().unwrap());
+    });
 }
 
 #[test]
 fn a_capture_refuses_another_visit_or_a_scene_that_already_ran() {
     let dir = root();
-    let mut stage = Stage::new(dir.path(), 3).unwrap();
+    let stage = Stage::new(dir.path(), 3).unwrap();
     let error = begin(dir.path(), slot(4)).unwrap_err().to_string();
     assert!(error.contains("staging visit 3"), "{error}");
-    stage.enter(Phase::Running).unwrap();
+    stage.run(now_ms());
+    until(|| phase(dir.path()) == Some(Phase::Running));
     let error = begin(dir.path(), slot(3)).unwrap_err().to_string();
     assert!(error.contains("already ran"), "{error}");
 }
 
+/// Replacing a file can wait for the disk. The second state is shorter.
 #[test]
-fn a_state_overwrites_the_last_one_because_replacing_a_file_can_wait_for_the_disk() {
+fn a_state_overwrites_the_last_one() {
     let dir = root();
-    let mut stage = Stage::new(dir.path(), 3).unwrap();
-    let mut file = File::open(state_path(dir.path())).unwrap();
-    // The second one is shorter.
+    let stage = Stage::new(dir.path(), 3).unwrap();
+    let file = File::open(state_path(dir.path())).unwrap();
     for phase in [Phase::Connect, Phase::Ready] {
-        stage.enter(phase).unwrap();
-        file.rewind().unwrap();
-        let state: State = serde_json::from_reader(&file).unwrap();
-        assert_eq!(state.phase, phase);
+        stage.enter(phase);
+        until(|| {
+            (&file).rewind().unwrap();
+            serde_json::from_reader::<_, State>(&file).is_ok_and(|state| state.phase == phase)
+        });
     }
 }
 
+/// Fresh beats must not hide when the scene started.
 #[test]
 fn a_capture_that_hears_of_the_scene_too_late_fails() {
     let dir = root();
-    let mut stage = Stage::new(dir.path(), 3).unwrap();
-    stage.enter(Phase::Ready).unwrap();
+    let stage = Stage::new(dir.path(), 3).unwrap();
+    stage.enter(Phase::Ready);
     std::thread::scope(|scope| {
         let capture = scope.spawn(|| begin(dir.path(), slot(3)));
-        let start = Instant::now();
-        while !stage.requested() {
-            assert!(start.elapsed() < Duration::from_secs(10));
-            std::thread::sleep(POLL);
-        }
-        // As if the disk had held this back for two seconds.
-        let late = State {
-            visit: 3,
-            phase: Phase::Running,
-            beat_ms: now_ms() - 2_000,
-        };
-        fs::write(state_path(dir.path()), serde_json::to_vec(&late).unwrap()).unwrap();
+        until(|| stage.requested());
+        let started = now_ms() - 2_200;
+        stage.run(started);
         let error = capture.join().unwrap().unwrap_err().to_string();
         assert!(error.contains("before the collector"), "{error}");
+        // The stage kept writing, but never another start time.
+        std::thread::sleep(BEAT * 3);
+        let state: State = read_json(&state_path(dir.path())).unwrap();
+        assert_eq!(state.started_ms, Some(started));
+        assert!(state.beat_ms > started + 3_000);
     });
+}
+
+#[test]
+fn a_failed_stage_stops_a_waiting_capture_and_rejects_a_finished_one() {
+    let dir = root();
+    let stage = Stage::new(dir.path(), 3).unwrap();
+    std::thread::scope(|scope| {
+        let capture = scope.spawn(|| begin(dir.path(), slot(3)));
+        std::thread::sleep(POLL * 5);
+        drop(stage);
+        let error = capture.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("`serve` failed"), "{error}");
+    });
+    let error = confirm(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("left during the capture"), "{error}");
+    // It says nothing about another visit, which may run without a stage.
+    assert!(!begin(dir.path(), slot(4)).unwrap());
+    // The next attempt starts over.
+    let stage = Stage::new(dir.path(), 3).unwrap();
+    assert_eq!(phase(dir.path()), Some(Phase::Starting));
+    stage.finish();
 }
 
 #[test]
@@ -121,6 +173,8 @@ mod visits {
             pause: ms(20),
             warmup: ms(60),
             window: ms(60),
+            tail: ms(20),
+            expiry: None,
         }
     }
 
@@ -130,17 +184,31 @@ mod visits {
         events: &[&str],
         capture: impl FnOnce(&Path) + Send,
     ) -> (Result<()>, Vec<String>) {
+        let visit = Visit::of(scene, None, 60);
+        play_visit(scene, &visit, &quick(), events, capture)
+    }
+
+    fn play_visit(
+        scene: Scene,
+        visit: &Visit,
+        timing: &Timing,
+        events: &[&str],
+        capture: impl FnOnce(&Path) + Send,
+    ) -> (Result<()>, Vec<String>) {
         let dir = root();
         let mut server = fake::start(dir.path(), 0);
         for event in events {
             fake::player(&mut server, event);
         }
-        let visit = Visit::of(scene, None, 60);
         let slot = Slot { scene, ..slot(1) };
-        let mut stage = Stage::new(dir.path(), 1).unwrap();
+        let stage = Stage::new(dir.path(), 1).unwrap();
         let result = std::thread::scope(|scope| {
             scope.spawn(|| capture(dir.path()));
-            play(&mut server, &mut stage, slot, &visit, &quick())
+            let result = play(&mut server, &stage, slot, visit, timing);
+            if result.is_ok() {
+                stage.finish();
+            }
+            result
         });
         // A scene without commands leaves no log.
         let commands = fs::read_to_string(dir.path().join("commands.txt")).unwrap_or_default();
@@ -200,5 +268,102 @@ mod visits {
         });
         let error = result.unwrap_err().to_string();
         assert!(error.contains("before `capture` started"), "{error}");
+    }
+
+    #[test]
+    fn a_server_that_starts_the_scene_slowly_fails_the_capture() {
+        let mut visit = Visit::of(Scene::DenseBase, None, 60);
+        visit.start = vec!["slow start".into()];
+        let timing = Timing {
+            window: Duration::from_secs(3),
+            ..quick()
+        };
+        let (_, commands) = play_visit(Scene::DenseBase, &visit, &timing, &["join"], |root| {
+            let error = begin(root, slot(1)).unwrap_err().to_string();
+            assert!(error.contains("before the collector"), "{error}");
+        });
+        assert_eq!(commands.last().unwrap(), "slow start");
+    }
+
+    #[test]
+    fn a_client_that_leaves_during_the_window_fails_the_visit_and_its_capture() {
+        let mut visit = Visit::of(Scene::DenseBase, None, 60);
+        visit.start.push("leave after 0.2".into());
+        let timing = Timing {
+            window: Duration::from_secs(20),
+            ..quick()
+        };
+        let (result, _) = play_visit(Scene::DenseBase, &visit, &timing, &["join"], |root| {
+            assert!(begin(root, slot(1)).unwrap());
+            until(|| phase(root) == Some(Phase::Failed));
+            assert!(confirm(root).is_err());
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("left during the window"), "{error}");
+    }
+
+    #[test]
+    fn a_client_may_leave_after_the_window() {
+        let mut visit = Visit::of(Scene::DenseBase, None, 60);
+        visit.start.push("leave after 0.2".into());
+        let timing = Timing {
+            tail: Duration::from_secs(20),
+            ..quick()
+        };
+        let start = Instant::now();
+        let (result, _) = play_visit(Scene::DenseBase, &visit, &timing, &["join"], |root| {
+            assert!(begin(root, slot(1)).unwrap());
+        });
+        result.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_scene_that_would_decay_during_the_window_never_starts() {
+        let visit = Visit::of(Scene::Items1024, None, 60);
+        let real = Timing::of(Scene::Items1024, &visit);
+        let waits = real.expiry.unwrap() - real.warmup - real.window - real.tail;
+        assert_eq!(waits, Duration::from_secs(200));
+        let timing = Timing {
+            expiry: Some(Duration::from_millis(400)),
+            ..quick()
+        };
+        let (result, commands) = play_visit(Scene::Items1024, &visit, &timing, &["join"], |root| {
+            until(|| phase(root) == Some(Phase::Failed));
+            assert!(begin(root, slot(1)).is_err());
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("would decay"), "{error}");
+        // It dropped the items in the visit and counted them.
+        assert!(commands.contains(&"function bench/items_0".to_owned()));
+        assert!(commands.contains(&"scoreboard players test actors bench 1024 1024".to_owned()));
+    }
+
+    /// `capture` used to run without the server when it came first.
+    #[test]
+    fn a_capture_waits_while_the_server_still_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut inputs = fake::inputs(dir.path());
+        let worlds = dir.path().join("worlds");
+        crate::worlds::prepare(&[Scene::Overdraw], &worlds, &inputs).unwrap();
+        // A server that takes a while and then fails.
+        inputs.server = dir.path().join("slow");
+        fake::script(&inputs.server, "#!/bin/sh\nsleep 1\nexit 1\n");
+        let input = dir.path().join("input");
+        let plan = bench_schema::Plan {
+            suite: SUITE.clone(),
+            profile: bench_schema::Profile::Competitive1080,
+            collector: bench_schema::Collector::MetalHud,
+            clients: vec![Client::Cinnabar, Client::Perlin],
+            scenes: vec![Scene::Overdraw],
+        };
+        crate::adapters::plan(&plan, Some(&input)).unwrap();
+        std::thread::scope(|scope| {
+            let serve = scope.spawn(|| serve(&input, 1, &worlds, &inputs));
+            until(|| input.join("server/server.log").exists());
+            // An error, not a capture without a stage.
+            assert!(begin(&input, slot(1)).is_err());
+            assert!(serve.join().unwrap().is_err());
+        });
     }
 }

@@ -1,6 +1,7 @@
 //! Builds, checks and restores the saved worlds.
 use crate::{
     adapters::{read_json, write_json},
+    interrupt,
     unastar::{Inputs, Server, config, write_files},
 };
 use anyhow::{Context, Result, ensure};
@@ -11,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
 };
 
@@ -46,6 +47,7 @@ fn sha256(mut source: impl io::Read) -> Result<String> {
 fn hash_tree(root: &Path) -> Result<BTreeMap<String, String>> {
     fn visit(root: &Path, dir: &Path, files: &mut BTreeMap<String, String>) -> Result<()> {
         for entry in fs::read_dir(dir)? {
+            interrupt::check()?;
             let path = entry?.path();
             if path.is_dir() {
                 visit(root, &path, files)?;
@@ -62,6 +64,15 @@ fn hash_tree(root: &Path) -> Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     visit(root, root, &mut files)?;
     Ok(files)
+}
+
+/// The server binary, the game data and the JAR.
+fn hashes(inputs: &Inputs) -> Result<[String; 3]> {
+    Ok([
+        sha256(File::open(&inputs.server)?)?,
+        digest(&hash_tree(&inputs.game_data)?)?,
+        sha256(File::open(&inputs.java_jar)?)?,
+    ])
 }
 
 fn digest(value: &impl Serialize) -> Result<String> {
@@ -82,6 +93,7 @@ fn recipe(world: &World) -> Result<String> {
 fn copy_world(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
+        interrupt::check()?;
         let entry = entry?;
         let name = entry.file_name();
         if ["LOG", "LOG.old", "LOCK"].iter().any(|skip| name == *skip) {
@@ -117,6 +129,18 @@ impl Snapshot {
     /// One value to compare between rigs that share a copied snapshot.
     pub fn digest(&self) -> Result<String> {
         digest(&self.files)
+    }
+
+    /// Name the inputs that differ from those that built this world.
+    pub fn changed(&self, inputs: &Inputs) -> Result<Vec<&'static str>> {
+        let built = [
+            ("server binary", &self.server_sha256),
+            ("game data", &self.game_data_sha256),
+            ("Java server JAR", &self.java_jar_sha256),
+        ];
+        let now = hashes(inputs)?;
+        let changed = built.into_iter().zip(now).filter(|((_, a), b)| *a != b);
+        Ok(changed.map(|((name, _), _)| name).collect())
     }
 
     /// Replace the server's world by an identical copy. Never remove a world from elsewhere.
@@ -155,11 +179,7 @@ pub fn prepare(scenes: &[Scene], out: &Path, inputs: &Inputs) -> Result<()> {
             wanted.push(scene);
         }
     }
-    let hashes = [
-        sha256(File::open(&inputs.server)?)?,
-        digest(&hash_tree(&inputs.game_data)?)?,
-        sha256(File::open(&inputs.java_jar)?)?,
-    ];
+    let hashes = hashes(inputs)?;
     println!(
         "Unastar has to be revision {}. Its file cannot prove that.",
         SUITE.server_revision
@@ -212,6 +232,7 @@ fn build(scene: Scene, out: &Path, inputs: &Inputs, hashes: &[String; 3]) -> Res
     server.generate(world.terrain, |done| {
         if terminal {
             print!("\r{} · {done} of {columns} columns", world.id);
+            let _ = io::stdout().flush();
         }
     })?;
     if terminal {
@@ -245,7 +266,9 @@ fn build(scene: Scene, out: &Path, inputs: &Inputs, hashes: &[String; 3]) -> Res
         files: hash_tree(&staged.path().join(WORLD))?,
     };
     write_json(&staged.path().join(MANIFEST), &snapshot)?;
-    fs::rename(staged.keep(), out.join(world.id))?;
+    fs::rename(staged.path(), out.join(world.id))?;
+    // It moved, so there is nothing left to remove.
+    let _ = staged.keep();
     fs::remove_file(log)?;
     Ok(snapshot)
 }
@@ -316,6 +339,24 @@ mod tests {
     }
 
     #[test]
+    fn other_inputs_than_those_that_built_the_world_are_named() {
+        let (dir, worlds, _) = prepared();
+        let snapshot = Snapshot::open(&worlds, "hud_ui", Scene::HudUi).unwrap();
+        let mut inputs = Inputs {
+            server: dir.path().join("unastar"),
+            game_data: dir.path().join("data"),
+            java_jar: dir.path().join("server.jar"),
+        };
+        assert!(snapshot.changed(&inputs).unwrap().is_empty());
+        inputs.server = dir.path().join("server.jar");
+        fs::write(dir.path().join("data/pack.json"), "[]").unwrap();
+        assert_eq!(
+            snapshot.changed(&inputs).unwrap(),
+            ["server binary", "game data"]
+        );
+    }
+
+    #[test]
     fn a_world_from_elsewhere_is_never_removed() {
         let (_dir, worlds, server) = prepared();
         let own = server.join("worlds/default/level.dat");
@@ -325,6 +366,26 @@ mod tests {
         let error = snapshot.restore(&worlds, &server).unwrap_err().to_string();
         assert!(error.contains("Move it away"), "{error}");
         assert_eq!(fs::read_to_string(own).unwrap(), "precious");
+    }
+
+    #[test]
+    fn a_world_that_cannot_be_published_leaves_no_temporary_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = fake::inputs(dir.path());
+        // Something else takes the name while the world is built.
+        let taken = "#!/bin/sh\nmkdir -p ../hud_ui/other\n";
+        fake::script(
+            &inputs.server,
+            &fake::SERVER.replacen("#!/bin/sh\n", taken, 1),
+        );
+        let worlds = dir.path().join("worlds");
+        assert!(prepare(&[Scene::HudUi], &worlds, &inputs).is_err());
+        let mut names: Vec<_> = fs::read_dir(&worlds)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["hud_ui", "hud_ui.log"]);
     }
 
     #[test]

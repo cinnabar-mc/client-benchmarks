@@ -120,10 +120,19 @@ echo log > worlds/default/db/LOG
 trap 'kill $! 2>/dev/null' EXIT
 tests=0
 if [ -n "$FAKE_CONNECT" ]; then
-  # A client that connects once this file exists.
-  (while [ ! -e "$FAKE_CONNECT" ]; do sleep 0.02; done
-   echo "t INFO unastar::server::runtime: Connection accepted addr=x"
-   echo "t INFO unastar::server::game: Player spawned as ECS entity") &
+  # A client that connects whenever this file appears. A killed server runs no trap, so look for it.
+  (while kill -0 $$ 2>/dev/null; do
+     if [ -e "$FAKE_CONNECT" ]; then
+       rm "$FAKE_CONNECT"
+       echo "t INFO unastar::server::runtime: Connection accepted addr=x"
+       echo "t INFO unastar::server::game: Player spawned as ECS entity"
+     fi
+     if [ -e "$FAKE_CONNECT.leave" ]; then
+       rm "$FAKE_CONNECT.leave"
+       echo "t INFO unastar::server::game: Player despawned session_id=1"
+     fi
+     sleep 0.02
+   done) &
 fi
 while read -r line; do
   [ -z "$FAKE_LOG" ] || echo "$line" >> "$FAKE_LOG"
@@ -132,6 +141,11 @@ while read -r line; do
     execute*) ;;
     join) echo "t INFO unastar::server::game: Player spawned as ECS entity";;
     leave) echo "t INFO unastar::server::game: Player despawned session_id=1";;
+    "leave after "*)
+      echo "t INFO console: commands.ok"
+      sleep "${line##* }"
+      echo "t INFO unastar::server::game: Player despawned session_id=1";;
+    slow*) sleep 2; echo "t INFO console: commands.ok";;
     testforblocks*)
       tests=$((tests + 1))
       if [ $tests -le "${FAKE_LOADING:-0}" ]; then echo "t ERROR console: commands.generic.outOfWorld"
@@ -190,6 +204,38 @@ done
     /// Make a player join or leave. The server prints no answer.
     pub fn player(server: &mut Server, event: &str) {
         server.send(&[event]).unwrap();
+    }
+}
+
+#[test]
+fn an_existing_path_loses_its_parent_components() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "b"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let path = existing(&dir.path().join("a").join("..").join("b")).unwrap();
+    assert!(path.is_absolute() && path.ends_with("b"));
+    assert!(!path.components().any(|part| part.as_os_str() == ".."));
+    assert!(existing(&dir.path().join("a/../c")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_killed_fake_server_leaves_no_process_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = fake::start(dir.path(), 0);
+    // After an answer, everything it starts is running.
+    server.run(&["good"]).unwrap();
+    drop(server);
+    let folder = dir.path().to_string_lossy().into_owned();
+    let start = Instant::now();
+    loop {
+        let list = Command::new("ps").args(["-axo", "args"]).output().unwrap();
+        if !String::from_utf8_lossy(&list.stdout).contains(&folder) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "still running");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

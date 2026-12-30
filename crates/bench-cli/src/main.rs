@@ -2,6 +2,7 @@ mod adapters;
 mod bundle;
 mod capture;
 mod demo;
+mod interrupt;
 mod report;
 mod showcase;
 mod stage;
@@ -88,17 +89,22 @@ enum Command {
         #[command(flatten)]
         runtime: Runtime,
     },
-    /// Record one focused visit using PresentMon or Metal HUD on this machine.
+    /// Record one focused visit using PresentMon or Metal HUD on this machine. With MangoHud, which
+    /// records by itself, start the served scene together with its log.
     Capture {
         input: PathBuf,
         #[arg(long)]
         visit: u16,
-        #[arg(long)]
-        pid: u32,
+        /// The game's process ID. MangoHud needs none.
+        #[arg(long, required_unless_present = "mangohud_logs")]
+        pid: Option<u32>,
         /// Read Metal HUD lines appended to the game's redirected stdout and stderr file instead of
         /// /usr/bin/log. Needed on macOS 27, which redacts them there.
         #[arg(long, value_name = "PATH")]
         metal_log: Option<PathBuf>,
+        /// The `output_folder` of MangoHud. The scene starts when a new log appears there.
+        #[arg(long, value_name = "DIR")]
+        mangohud_logs: Option<PathBuf>,
     },
     /// Import completed external captures from a plan directory.
     Run {
@@ -183,7 +189,18 @@ fn doctor(probe: bool) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let command = Cli::parse().command;
+    // These leave large worlds and running games behind unless they clean up.
+    if matches!(
+        command,
+        Command::Prepare { .. }
+            | Command::Serve { .. }
+            | Command::Record { .. }
+            | Command::Capture { .. }
+    ) {
+        interrupt::watch()?;
+    }
+    match command {
         Command::Doctor { probe } => doctor(probe)?,
         Command::Plan {
             mut clients,
@@ -235,7 +252,12 @@ fn main() -> Result<()> {
             visit,
             pid,
             metal_log,
-        } => adapters::record(&input, visit, pid, native()?, metal_log.as_deref())?,
+            mangohud_logs,
+        } => {
+            let (metal, mango) = (metal_log.as_deref(), mangohud_logs.as_deref());
+            let pid = pid.unwrap_or_default();
+            adapters::record(&input, visit, pid, native()?, metal, mango)?;
+        }
         Command::Run {
             input,
             out,

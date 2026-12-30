@@ -1,12 +1,12 @@
 //! Films each scene with Cinnabar. Nothing here produces or touches a benchmark result.
 use crate::{
     adapters::{read_json, write_json},
-    stage,
+    interrupt, stage,
     unastar::{Event, Inputs, Server, existing},
 };
 use anyhow::{Context, Result, bail, ensure};
 use bench_scenes::Visit;
-use bench_schema::{Client, SUITE, Scene};
+use bench_schema::{Client, SUITE, Scene, Track};
 use clap::Args;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -99,6 +99,7 @@ impl Mcp {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        interrupt::check()?;
         self.id += 1;
         let request = json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
         let input = self.input.as_mut().context("no MCP input")?;
@@ -146,12 +147,18 @@ impl Drop for Mcp {
 
 /// The benchmark profile's look, in the client's own settings.
 fn settings(scene: Scene) -> Value {
+    let rail = scene.rail();
+    // Zero lets Cinnabar decide from the render distance.
+    let far_terrain = match rail.track {
+        Track::Lod => 1,
+        Track::FullDetail => 2,
+    };
     json!({"schema": 4, "values": {
-        "render_distance": scene.rail().render_distance,
+        "render_distance": rail.render_distance,
         "field_of_view": 70,
         "vsync": 0,
         "msaa": 1,
-        "far_terrain_mode": 0,
+        "far_terrain_mode": far_terrain,
         "hide_hud": u8::from(!scene.timed_hud_visible()),
         "hide_hand": 1,
         "view_bobbing": 0,
@@ -184,11 +191,17 @@ pub fn record(
     // One temporary profile keeps the accounts, packs and settings of this machine out of the
     // videos, and the client's compiled shaders between them.
     let home = tempfile::tempdir()?;
-    fs::create_dir(home.path().join("config"))?;
     let mut clips = vec![];
     let mut failed = vec![];
     for &scene in scenes {
         println!("{} · recording {} s", scene.name(), options.seconds);
+        // A cold join starts without any cache.
+        let empty = tempfile::tempdir()?;
+        let home = if scene == Scene::ColdJoin {
+            &empty
+        } else {
+            &home
+        };
         let tools = [&client, &mcp, &checkout, home.path()];
         // One failure must not cost the other videos.
         match film(scene, worlds, &out, inputs, options, tools) {
@@ -198,9 +211,13 @@ pub fn record(
                 failed.push(scene.name());
             }
         }
+        if interrupt::check().is_err() {
+            break;
+        }
     }
     write_json(&out.join("showcase.json"), &clips)?;
     println!("{} videos. They are no benchmark results.", clips.len());
+    interrupt::check()?;
     ensure!(
         failed.is_empty(),
         "not recorded: {}. Read their server.log files",
@@ -222,6 +239,7 @@ fn film(
     let visit = Visit::of(scene, speed, options.seconds);
     let folder = tempfile::tempdir()?;
     let choices = serde_json::to_vec(&settings(scene))?;
+    fs::create_dir_all(home.join("config"))?;
     fs::write(home.join("config/settings.json"), choices)?;
     // Outside the temporary folder, so that it outlives a failed recording.
     let log = out.join(format!("{}.server.log", scene.name()));
@@ -250,16 +268,16 @@ fn film(
         mcp.call("record_start", start)?;
         let began = Instant::now();
         join(&mut mcp, &mut server, scene)?;
-        std::thread::sleep(length.saturating_sub(began.elapsed()));
+        stage::hold(&mut server, length.saturating_sub(began.elapsed()))?;
     } else {
         join(&mut mcp, &mut server, scene)?;
-        let timing = stage::Timing::of(scene);
-        stage::settle(&mut server, &visit, &timing, |_, pause| {
-            std::thread::sleep(pause);
-            Ok(())
-        })?;
+        stage::settle(&mut server, &visit, &stage::Timing::of(scene, &visit))?;
         server.run(&visit.warmup)?;
-        std::thread::sleep(Duration::from_secs(3));
+        // Dropped items need almost four seconds.
+        stage::hold(&mut server, Duration::from_secs(5))?;
+        if let Some((selector, expected)) = visit.added {
+            server.tally(selector, expected)?;
+        }
         mcp.call("record_start", start)?;
         server.run(&visit.start)?;
         let began = Instant::now();
@@ -267,15 +285,17 @@ fn film(
             let pause = length.saturating_sub(began.elapsed());
             if scene == Scene::HudUi {
                 // The specification toggles the inventory every five seconds.
-                std::thread::sleep(pause.min(Duration::from_secs(5)));
+                stage::hold(&mut server, pause.min(Duration::from_secs(5)))?;
                 mcp.call("input", json!({"press": ["key.inventory"]}))?;
             } else {
-                std::thread::sleep(pause);
+                stage::hold(&mut server, pause)?;
             }
         }
     }
     let frames = u64::from(options.seconds) * u64::from(options.fps);
     fill(&mut mcp, frames, Duration::from_secs(120))?;
+    // The client may have left while it caught up.
+    stage::hold(&mut server, Duration::from_millis(100))?;
     mcp.call("record_stop", json!({}))?;
     mcp.call("quit", json!({}))?;
     server.stop()?;
@@ -322,6 +342,13 @@ fn check(capture: &Value, scene: Scene, frames: u64) -> Result<()> {
     ensure!(
         *shown == wanted,
         "the client drew {shown} chunks instead of {wanted}"
+    );
+    // Set when Cinnabar draws simplified terrain beyond the loaded chunks. It is empty as well when
+    // such terrain only lies within them, so it proves nothing for the LOD track.
+    let horizon = &capture["horizon_lod_chunks"];
+    ensure!(
+        scene.rail().track == Track::Lod || horizon.is_null(),
+        "the client drew simplified terrain up to {horizon} chunks in a full-detail scene"
     );
     ensure!(
         capture["complete"] == true && capture["frames"].as_u64() >= Some(frames),

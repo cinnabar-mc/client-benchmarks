@@ -24,6 +24,9 @@ fn the_client_films_each_scene_at_its_own_distance_and_hud() {
         assert_eq!(values["render_distance"], scene.rail().render_distance);
         let shown = [Scene::HudUi, Scene::Armor200].contains(&scene);
         assert_eq!(values["hide_hud"], u8::from(!shown), "{}", scene.name());
+        // On or off, never automatic.
+        let far = if scene == Scene::Vista96Lod { 1 } else { 2 };
+        assert_eq!(values["far_terrain_mode"], far, "{}", scene.name());
     }
 }
 
@@ -115,5 +118,116 @@ fn a_video_at_another_distance_or_cut_short_is_refused() {
         json!({}),
     ] {
         assert!(check(bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn simplified_terrain_is_refused_in_a_full_detail_video() {
+    let capture = |horizon| json!({"render_distance": 96, "frames": 1, "complete": true, "horizon_lod_chunks": horizon});
+    let error = check(&capture(json!(128)), Scene::Vista96Full, 1)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("full-detail"), "{error}");
+    check(&capture(Value::Null), Scene::Vista96Full, 1).unwrap();
+    // It reports only what lies beyond the loaded chunks, so both are possible here.
+    for horizon in [json!(128), Value::Null] {
+        check(&capture(horizon), Scene::Vista96Lod, 1).unwrap();
+    }
+}
+
+#[cfg(unix)]
+mod films {
+    use super::*;
+    use crate::unastar::tests::fake;
+
+    /// Connects by creating a file for the fake server, and "films" at once. Logs every request.
+    const MCP: &str = r#"#!/bin/sh
+while read -r line; do
+  printf '%s\n' "$line" >> DIR/requests.txt
+  id=${line#*'"id":'}; id=${id%%,*}
+  text=done
+  case "$line" in
+    *'"name":"connect"'*) : > DIR/connect;;
+    *'"name":"record_start"'*)
+      path=${line#*'"path":"'}; path=${path%%'"'*};;
+    *'"screen"'*) LEAVE;;
+    *'"name":"state"'*) text='{\"recording\":{\"frames\":9999}}';;
+    *'"name":"record_stop"'*)
+      : > "$path"
+      echo '{"render_distance":12,"frames":9999,"complete":true}' > "${path%.mp4}.capture.json";;
+  esac
+  printf '%s\n' '{"id":'"$id"',"result":{"content":[{"type":"text","text":"'"$text"'"}]}}'
+done
+"#;
+
+    /// Film with fake tools into `videos`. The shell runs `leave` once the client has loaded.
+    /// Return the requests to the MCP server.
+    fn film(scenes: &[Scene], videos: &str, leave: &str) -> (Result<()>, Vec<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let inputs = fake::inputs(dir.path());
+        // The environment belongs to all tests, so put the path into the script.
+        let connect = format!("#!/bin/sh\nFAKE_CONNECT={root}/connect\n");
+        let server = fake::SERVER.replacen("#!/bin/sh\n", &connect, 1);
+        fake::script(&inputs.server, &server);
+        let mcp = dir.path().join("mcp");
+        fake::script(&mcp, &MCP.replace("LEAVE", leave).replace("DIR", root));
+        let worlds = dir.path().join("worlds");
+        crate::worlds::prepare(scenes, &worlds, &inputs).unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let options = Options {
+            checkout: dir.path().into(),
+            cinnabar: Some(inputs.server.clone()),
+            cinnabar_mcp: Some(mcp),
+            seconds: 1,
+            speed: 64,
+            size: [640, 360],
+            fps: 20,
+        };
+        let out = dir.path().join(videos);
+        let result = record(scenes, &worlds, &out, &inputs, &options);
+        let requests = fs::read_to_string(dir.path().join("requests.txt")).unwrap();
+        let requests = requests.lines().map(|l| serde_json::from_str(l).unwrap());
+        (result, requests.collect())
+    }
+
+    fn arguments<'a>(requests: &'a [Value], tool: &str) -> Vec<&'a Value> {
+        let calls = requests.iter().map(|request| &request["params"]);
+        calls
+            .filter(|call| call["name"] == tool)
+            .map(|call| &call["arguments"])
+            .collect()
+    }
+
+    #[test]
+    fn a_cold_join_gets_a_profile_without_caches() {
+        let scenes = [Scene::WarmJoin, Scene::ColdJoin, Scene::WarmJoin];
+        let (result, requests) = film(&scenes, "videos", ":");
+        result.unwrap();
+        let launches = arguments(&requests, "launch_client");
+        let homes: Vec<_> = launches
+            .iter()
+            .map(|launch| launch["env"]["CINNABAR_USER_ROOT"].as_str().unwrap())
+            .collect();
+        assert_eq!(homes[0], homes[2]);
+        assert_ne!(homes[0], homes[1]);
+    }
+
+    #[test]
+    fn a_client_that_leaves_fails_its_video() {
+        let (result, _) = film(&[Scene::ColdJoin], "videos", ": > DIR/connect.leave");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("not recorded: cold_join"), "{error}");
+    }
+
+    /// Cinnabar refuses a video path with `..`.
+    #[test]
+    fn a_relative_output_folder_reaches_the_client_without_parent_components() {
+        let (result, requests) = film(&[Scene::ColdJoin], "sub/../videos", ":");
+        result.unwrap();
+        let start = arguments(&requests, "record_start")[0];
+        let path = start["path"].as_str().unwrap();
+        assert!(path.ends_with("videos/cold_join.mp4"), "{path}");
+        assert!(!path.contains(".."), "{path}");
     }
 }

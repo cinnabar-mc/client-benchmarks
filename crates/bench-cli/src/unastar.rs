@@ -1,4 +1,5 @@
 //! Runs the server and drives its console.
+use crate::interrupt;
 use anyhow::{Context, Result, bail, ensure};
 use bench_scenes::{Area, Count, Pose, SEED, Step};
 use bench_schema::SUITE;
@@ -66,11 +67,17 @@ impl Runtime {
     }
 }
 
-/// The absolute form of a path that has to exist. Unlike `canonicalize`, it adds no `\\?\` prefix on
-/// Windows, where such a path accepts no forward slashes.
+/// The absolute form of a path that has to exist, without `..`, which Cinnabar refuses.
 pub fn existing(path: &Path) -> Result<PathBuf> {
     ensure!(path.try_exists()?, "{} does not exist", path.display());
-    Ok(std::path::absolute(path)?)
+    // On Windows, `canonicalize` adds a `\\?\` prefix, and such a path accepts no forward slashes.
+    // `absolute` already removes `..` there.
+    let absolute = if cfg!(windows) {
+        std::path::absolute(path)
+    } else {
+        path.canonicalize()
+    };
+    Ok(absolute?)
 }
 
 /// A save during a visit would disturb it, and every visit restores the world anyway.
@@ -195,6 +202,8 @@ const UNSAVED: usize = 80;
 const SAVE_POLL: Duration = Duration::from_millis(500);
 /// Between two checks while nothing else happens.
 const IDLE: Duration = Duration::from_millis(50);
+/// Between two looks for an interruption.
+const ALERT: Duration = Duration::from_millis(100);
 
 pub struct Server {
     child: Child,
@@ -259,8 +268,9 @@ impl Server {
     fn until<T>(&mut self, wait: Duration, mut fits: impl FnMut(&Line) -> Option<T>) -> Result<T> {
         let deadline = Instant::now() + wait;
         loop {
+            interrupt::check()?;
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
+            match self.lines.recv_timeout(left.min(ALERT)) {
                 Ok(line) => {
                     if let Some(found) = fits(&line) {
                         return Ok(found);
@@ -271,6 +281,7 @@ impl Server {
                         _ => {}
                     }
                 }
+                Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
                 Err(RecvTimeoutError::Timeout) => bail!("Unastar did not answer in time"),
                 Err(RecvTimeoutError::Disconnected) => bail!("Unastar stopped"),
             }
@@ -433,44 +444,44 @@ impl Server {
         self.within(step.area, |server| server.run(&step.commands))
     }
 
-    /// Actors load after their chunks, so allow them some time.
     pub fn count(&mut self, count: &Count) -> Result<()> {
-        const WAIT: Duration = Duration::from_secs(20);
-        let Count {
-            area,
-            selector,
-            expected,
-        } = *count;
-        self.within(area, |server| {
-            let start = Instant::now();
-            loop {
-                server.ask(&["scoreboard players set actors bench 0"])?;
-                // `/execute` prints nothing unless it fails, so look for the second answer.
-                let test = "commands.scoreboard.players.test";
-                server.send(&[
-                    format!("execute as {selector} run scoreboard players add actors bench 1"),
-                    format!("scoreboard players test actors bench {expected} {expected}"),
-                ])?;
-                let answer = loop {
-                    let answer = server.answer()?;
-                    if answer.text.starts_with(test) {
-                        break answer;
-                    }
-                };
-                if answer.ok {
-                    return Ok(());
-                }
-                ensure!(
-                    start.elapsed() < WAIT,
-                    "expected exactly {expected} of {selector}"
-                );
-                std::thread::sleep(Duration::from_millis(250));
-            }
+        self.within(count.area, |server| {
+            server.tally(count.selector, count.expected)
         })
+    }
+
+    /// Require an exact number of loaded actors. They load after their chunks, so allow some time.
+    pub fn tally(&mut self, selector: &str, expected: u16) -> Result<()> {
+        const WAIT: Duration = Duration::from_secs(20);
+        let start = Instant::now();
+        loop {
+            self.ask(&["scoreboard players set actors bench 0"])?;
+            // `/execute` prints nothing unless it fails, so look for the second answer.
+            let test = "commands.scoreboard.players.test";
+            self.send(&[
+                format!("execute as {selector} run scoreboard players add actors bench 1"),
+                format!("scoreboard players test actors bench {expected} {expected}"),
+            ])?;
+            let answer = loop {
+                let answer = self.answer()?;
+                if answer.text.starts_with(test) {
+                    break answer;
+                }
+            };
+            if answer.ok {
+                return Ok(());
+            }
+            ensure!(
+                start.elapsed() < WAIT,
+                "expected exactly {expected} of {selector}"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
 
     /// Return the next player event, or `None` after `wait`.
     pub fn event(&mut self, wait: Duration) -> Result<Option<Event>> {
+        interrupt::check()?;
         if let Some(event) = self.events.pop_front() {
             return Ok(Some(event));
         }
@@ -487,6 +498,7 @@ impl Server {
         self.send(&["stop"])?;
         let deadline = Instant::now() + STOP;
         while Instant::now() < deadline {
+            interrupt::check()?;
             if let Some(status) = self.child.try_wait()? {
                 ensure!(status.success(), "Unastar did not exit cleanly");
                 return Ok(());

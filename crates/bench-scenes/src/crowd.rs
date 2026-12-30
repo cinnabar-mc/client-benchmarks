@@ -181,27 +181,42 @@ pub(crate) const UNSTACKABLE: [&str; 16] = [
 
 pub fn items(world: &mut World) {
     let scene = Scene::Items1024;
-    let places = lying();
-    terraces(world, scene, &places, 32);
+    terraces(world, scene, &lying(), 32);
     world.sight(scene);
-    let [x, _, z] = scene.rail().start;
-    let area = crate::Area::blocks([x - 40, z - 16], [x + 40, z + 64]);
-    // A drop hops in a random direction. Tag each one, let it land, then put it in its place.
-    let mut drop = vec![];
-    let mut place = vec![];
-    for (i, [x, y, z]) in places.iter().enumerate() {
-        let table = i % UNSTACKABLE.len();
-        drop.push(format!(
-            "loot spawn {x:.2} {y} {z:.2} loot \"bench/item_{table}\""
-        ));
-        drop.push(format!("tag @e[type=item,tag=!placed] add item_{i}"));
-        drop.push(format!("tag @e[tag=item_{i}] add placed"));
-        place.push(format!("tp @e[tag=item_{i}] {x:.2} {y} {z:.2}"));
-    }
-    world.step(area, drop);
-    world.step(area, place);
-    world.count("@e[type=item]", scene.rail().items);
     world.pack.extend(pack::loot());
+}
+
+/// Items vanish this many seconds after they were dropped.
+pub(crate) const ITEM_LIFE: u16 = 300;
+
+/// Functions that drop the items and then put each in its place. The first one starts the others.
+/// Each handles a few items, so that no tick takes long.
+pub(crate) fn drop_items() -> Vec<(String, String)> {
+    const BATCH: usize = 64;
+    /// A drop hops in a random direction and lies still after this many ticks.
+    const LAND: u32 = 40;
+    let places: Vec<_> = lying().into_iter().enumerate().collect();
+    let drop = |&(i, [x, y, z]): &(usize, [f64; 3])| {
+        let table = i % UNSTACKABLE.len();
+        format!(
+            "loot spawn {x:.2} {y} {z:.2} loot \"bench/item_{table}\"\n\
+             tag @e[type=item,tag=!placed] add item_{i}\ntag @e[tag=item_{i}] add placed\n"
+        )
+    };
+    let place =
+        |&(i, [x, y, z]): &(usize, [f64; 3])| format!("tp @e[tag=item_{i}] {x:.2} {y} {z:.2}\n");
+    let batches = || places.chunks(BATCH);
+    let mut texts: Vec<String> = batches().map(|b| b.iter().map(drop).collect()).collect();
+    let dropped = texts.len();
+    texts.extend(batches().map(|b| b.iter().map(place).collect::<String>()));
+    let last = texts.len() - 1;
+    let name = |i: usize| format!("bench/items_{i}");
+    let queue = |(i, text): (usize, String)| {
+        let ticks = if i + 1 == dropped { LAND } else { 1 };
+        let next = format!("schedule delay add {} {ticks} replace\n", name(i + 1));
+        (name(i), if i < last { text + &next } else { text })
+    };
+    texts.into_iter().enumerate().map(queue).collect()
 }
 
 /// Emitters for `count` particles. Each holds [`pack::PARTICLES_PER_EMITTER`].

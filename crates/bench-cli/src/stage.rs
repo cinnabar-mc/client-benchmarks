@@ -1,23 +1,31 @@
 //! Runs the server side of one visit and starts the scene together with the collector.
 use crate::{
     adapters::{find_slot, read_json},
+    interrupt,
     unastar::{Event, Inputs, NO_AUTOSAVE, Server, config, write_files},
     worlds::Snapshot,
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bench_scenes::Visit;
 use bench_schema::{SUITE, Scene, Slot};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{Seek, Write},
+    io::{self, Seek, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        mpsc::{self, RecvTimeoutError, Sender},
+    },
+    thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
+    /// Restoring the world and starting the server.
+    Starting,
     /// No player yet, or still loading.
     Joining,
     Warmup,
@@ -26,25 +34,29 @@ pub enum Phase {
     /// A join scene waits for the client to connect.
     Connect,
     Running,
+    /// Outlives the stage, so that `capture` rejects what it recorded.
+    Failed,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
     visit: u16,
     phase: Phase,
     /// Proves that the stage is alive.
     beat_ms: u64,
+    /// When the scene started. It never changes afterwards.
+    started_ms: Option<u64>,
 }
 
 const POLL: Duration = Duration::from_millis(20);
 const BEAT: Duration = Duration::from_millis(500);
 /// A state older than this belongs to a stage that stopped.
 const STALE_MS: u64 = 5_000;
-/// The collector may start this much later than the scene.
-const LATE_MS: u64 = 500;
+/// The scene and the collector may start this far apart.
+pub const LATE_MS: u64 = 500;
 /// Spaces fill every state up to this length, so that it covers the one before.
-const STATE_LEN: usize = 96;
+const STATE_LEN: usize = 128;
 
 fn state_path(root: &Path) -> PathBuf {
     root.join("server/stage.json")
@@ -58,125 +70,194 @@ fn now_ms() -> u64 {
     now.map_or(0, |time| time.as_millis() as u64)
 }
 
-/// The side that runs the scene.
-struct Stage<'a> {
-    root: &'a Path,
-    file: File,
-    visit: u16,
-    phase: Phase,
-    written: Option<Instant>,
+/// The side that runs the scene. A thread keeps its state file fresh while a server starts or the
+/// disk is busy. A stage that ends without [`Stage::finish`] leaves the file behind as failed.
+struct Stage {
+    root: PathBuf,
+    state: Arc<Mutex<State>>,
+    wake: Option<Sender<()>>,
+    writer: Option<JoinHandle<()>>,
 }
 
-impl<'a> Stage<'a> {
-    fn new(root: &'a Path, visit: u16) -> Result<Self> {
+impl Stage {
+    fn new(root: &Path, visit: u16) -> Result<Self> {
         remove(&request_path(root))?;
         remove(&state_path(root))?;
-        let mut stage = Self {
-            root,
-            file: File::create_new(state_path(root))?,
-            visit,
-            phase: Phase::Joining,
-            written: None,
-        };
-        stage.enter(Phase::Joining)?;
-        Ok(stage)
-    }
-
-    fn enter(&mut self, phase: Phase) -> Result<()> {
-        self.phase = phase;
-        self.written = None;
-        self.beat()
-    }
-
-    /// Refresh the state file when it is due. Write in place, because a file system may flush a
-    /// file that replaces another, and a busy disk then holds up the scene for seconds.
-    fn beat(&mut self) -> Result<()> {
-        if self.written.is_some_and(|at| at.elapsed() < BEAT) {
-            return Ok(());
-        }
         let state = State {
-            visit: self.visit,
-            phase: self.phase,
+            visit,
+            phase: Phase::Starting,
             beat_ms: now_ms(),
+            started_ms: None,
         };
-        let mut text = serde_json::to_vec(&state)?;
-        ensure!(text.len() <= STATE_LEN, "the state is too long");
-        text.resize(STATE_LEN, b' ');
-        self.file.rewind()?;
-        self.file.write_all(&text)?;
-        self.written = Some(Instant::now());
-        Ok(())
+        let mut file = File::create_new(state_path(root))?;
+        write(&mut file, state)?;
+        let state = Arc::new(Mutex::new(state));
+        let (wake, woken) = mpsc::channel();
+        let shared = state.clone();
+        let writer = std::thread::spawn(move || {
+            loop {
+                let last = woken.recv_timeout(BEAT) == Err(RecvTimeoutError::Disconnected);
+                let mut state = *lock(&shared);
+                state.beat_ms = now_ms();
+                // `capture` notices when the file gets old.
+                let _ = write(&mut file, state);
+                if last {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            root: root.into(),
+            state,
+            wake: Some(wake),
+            writer: Some(writer),
+        })
+    }
+
+    fn enter(&self, phase: Phase) {
+        lock(&self.state).phase = phase;
+        if let Some(wake) = &self.wake {
+            let _ = wake.send(());
+        }
+    }
+
+    /// The scene runs since `started_ms`, which was taken before its first command.
+    fn run(&self, started_ms: u64) {
+        lock(&self.state).started_ms = Some(started_ms);
+        self.enter(Phase::Running);
     }
 
     fn requested(&self) -> bool {
-        request_path(self.root).exists()
+        request_path(&self.root).exists()
+    }
+
+    fn close(&mut self) {
+        self.wake = None;
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+        let _ = fs::remove_file(request_path(&self.root));
+    }
+
+    fn finish(mut self) {
+        self.close();
+        let _ = fs::remove_file(state_path(&self.root));
     }
 }
 
-impl Drop for Stage<'_> {
+impl Drop for Stage {
     fn drop(&mut self) {
-        let _ = fs::remove_file(state_path(self.root));
-        let _ = fs::remove_file(request_path(self.root));
+        if self.writer.is_some() {
+            lock(&self.state).phase = Phase::Failed;
+            self.close();
+        }
     }
+}
+
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Write in place. A file system may flush a file that replaces another, which takes seconds on a
+/// busy disk.
+fn write(file: &mut File, state: State) -> io::Result<()> {
+    let mut text = serde_json::to_vec(&state)?;
+    debug_assert!(text.len() <= STATE_LEN);
+    text.resize(STATE_LEN, b' ');
+    file.rewind()?;
+    file.write_all(&text)
 }
 
 fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     }
 }
 
-/// Called by `capture`. If a stage runs this visit, wait for its warmup and start the scene.
-/// Return whether one did.
-pub fn begin(root: &Path, slot: Slot) -> Result<bool> {
-    let read = || -> Option<State> {
-        let state: State = read_json(&state_path(root)).ok()?;
-        (now_ms().abs_diff(state.beat_ms) < STALE_MS).then_some(state)
-    };
-    // A read can meet a half-written state, which does not parse.
-    let Some(mut state) = read().or_else(|| {
-        std::thread::sleep(POLL * 5);
-        read()
-    }) else {
-        return Ok(false);
-    };
-    let mut requested = false;
-    let mut lost = Instant::now();
+/// What `capture` finds in the state file.
+enum Seen {
+    Nothing,
+    /// Half written, or from a stage that stopped without cleaning up.
+    Unclear,
+    State(State),
+}
+
+fn look(root: &Path) -> Seen {
+    let path = state_path(root);
+    match read_json::<State>(&path) {
+        Ok(state)
+            if state.phase == Phase::Failed || now_ms().abs_diff(state.beat_ms) < STALE_MS =>
+        {
+            Seen::State(state)
+        }
+        _ if path.exists() => Seen::Unclear,
+        _ => Seen::Nothing,
+    }
+}
+
+/// Called by `capture`. If a stage runs this visit, wait for its warmup and for `armed`, then start
+/// the scene. Return whether one did. Prepare the collector first, because the scene does not wait.
+pub fn begin(root: &Path, slot: Slot, mut armed: impl FnMut() -> Result<bool>) -> Result<bool> {
+    let (mut staged, mut requested) = (false, false);
+    let mut clear = Instant::now();
     loop {
-        ensure!(
-            state.visit == slot.number,
-            "the server is staging visit {}",
-            state.visit
-        );
-        match state.phase {
-            Phase::Running if requested => {
-                let late = now_ms().abs_diff(state.beat_ms);
+        interrupt::check()?;
+        match look(root) {
+            Seen::Nothing if !staged => return Ok(false),
+            Seen::Unclear if !staged && clear.elapsed() > POLL * 5 => return Ok(false),
+            Seen::Unclear if clear.elapsed() < Duration::from_millis(STALE_MS) => {}
+            Seen::Nothing | Seen::Unclear => bail!("the server stopped before the scene started"),
+            // Another visit failed earlier. This one runs without a stage.
+            Seen::State(state) if state.phase == Phase::Failed && state.visit != slot.number => {
+                return Ok(false);
+            }
+            Seen::State(state) => {
+                (staged, clear) = (true, Instant::now());
                 ensure!(
-                    late < LATE_MS,
-                    "the scene started {late} ms before the collector. Serve the visit again"
+                    state.visit == slot.number,
+                    "the server is staging visit {}",
+                    state.visit
                 );
-                return Ok(true);
+                match state.phase {
+                    Phase::Failed => bail!("`serve` failed. {AGAIN}"),
+                    Phase::Running if requested => {
+                        let started = state.started_ms.context("no start time")?;
+                        let late = now_ms().abs_diff(started);
+                        ensure!(
+                            late < LATE_MS,
+                            "the scene started {late} ms before the collector. {AGAIN}"
+                        );
+                        return Ok(true);
+                    }
+                    Phase::Running => bail!("this scene already ran. {AGAIN}"),
+                    Phase::Ready if !requested && armed()? => {
+                        fs::write(request_path(root), [])?;
+                        requested = true;
+                    }
+                    _ => {}
+                }
             }
-            Phase::Running => bail!("this scene already ran. Serve the visit again"),
-            Phase::Ready if !requested => {
-                fs::write(request_path(root), [])?;
-                requested = true;
-            }
-            _ => {}
         }
         std::thread::sleep(POLL);
-        match read() {
-            Some(next) => {
-                state = next;
-                lost = Instant::now();
-            }
-            None => ensure!(
-                lost.elapsed() < Duration::from_millis(STALE_MS),
-                "the server stopped before the scene started"
-            ),
-        }
     }
+}
+
+const AGAIN: &str = "Serve the visit again";
+
+/// Called by `capture` after the window of a visit that a stage started. A stage that ended well has
+/// removed its file.
+pub fn confirm(root: &Path) -> Result<()> {
+    let ended_well = match look(root) {
+        Seen::Nothing => true,
+        Seen::Unclear => false,
+        Seen::State(state) => state.phase != Phase::Failed,
+    };
+    ensure!(
+        ended_well,
+        "the client or the server left during the capture. {AGAIN}"
+    );
+    Ok(())
 }
 
 /// How long each part of a visit takes.
@@ -186,18 +267,23 @@ pub struct Timing {
     /// Between two repetitions of the pose.
     pause: Duration,
     warmup: Duration,
-    /// With a moment for the collector to start and stop.
     window: Duration,
+    /// Keep the server for this long after the window, while the collector stops.
+    tail: Duration,
+    /// Until the scene decays, from the start of the warmup.
+    expiry: Option<Duration>,
 }
 
 impl Timing {
-    pub fn of(scene: Scene) -> Self {
+    pub fn of(scene: Scene, visit: &Visit) -> Self {
         let seconds = |n: u16| Duration::from_secs(n.into());
         Self {
             settle: seconds(15 + scene.rail().render_distance / 2),
             pause: seconds(2),
             warmup: seconds(SUITE.warmup_seconds),
-            window: seconds(SUITE.window_seconds + 10),
+            window: seconds(SUITE.window_seconds),
+            tail: seconds(10),
+            expiry: visit.expires.map(seconds),
         }
     }
 }
@@ -212,6 +298,13 @@ pub fn open(
     log: &Path,
 ) -> Result<Server> {
     let snapshot = Snapshot::open(worlds, visit.world, scene)?;
+    // Builds of one revision for two systems differ, so this is no error.
+    for name in snapshot.changed(inputs)? {
+        eprintln!(
+            "Warning: world {} was prepared with another {name}.",
+            visit.world
+        );
+    }
     snapshot.restore(worlds, server)?;
     let functions: Vec<_> = visit
         .functions
@@ -233,57 +326,49 @@ pub fn open(
     Server::start(inputs, server, log)
 }
 
-/// Wait for one event while keeping the stage alive.
-fn wait_for(server: &mut Server, stage: &mut Stage<'_>, wanted: Event) -> Result<()> {
-    while server.event(POLL)? != Some(wanted) {
-        stage.beat()?;
-    }
+/// Wait for one event.
+fn wait_for(server: &mut Server, wanted: Event) -> Result<()> {
+    while server.event(POLL)? != Some(wanted) {}
     Ok(())
 }
 
 /// Let time pass. Fail if the player leaves.
-fn hold(server: &mut Server, stage: &mut Stage<'_>, time: Duration) -> Result<()> {
+pub fn hold(server: &mut Server, time: Duration) -> Result<()> {
     let start = Instant::now();
-    while start.elapsed() < time {
+    loop {
+        let left = time.saturating_sub(start.elapsed());
         ensure!(
-            server.event(POLL)? != Some(Event::Left),
+            server.event(left.min(POLL))? != Some(Event::Left),
             "the client left the server"
         );
-        stage.beat()?;
+        if left.is_zero() {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 /// Repeat the pose until the client has loaded, because it can ignore one while loading.
-/// `rest` lets the given time pass.
-pub fn settle(
-    server: &mut Server,
-    visit: &Visit,
-    timing: &Timing,
-    mut rest: impl FnMut(&mut Server, Duration) -> Result<()>,
-) -> Result<()> {
+pub fn settle(server: &mut Server, visit: &Visit, timing: &Timing) -> Result<()> {
     let start = Instant::now();
     while start.elapsed() < timing.settle {
         server.run(&visit.pose)?;
-        rest(server, timing.pause)?;
+        hold(server, timing.pause)?;
     }
     server.run(&visit.pose)
 }
 
 pub fn serve(root: &Path, number: u16, worlds: &Path, inputs: &Inputs) -> Result<()> {
     let slot = find_slot(root, number)?;
+    // First, so that a `capture` that starts now waits for this stage.
+    let stage = Stage::new(root, number)?;
     let visit = Visit::of(slot.scene, slot.speed_bps, SUITE.window_seconds);
+    let timing = Timing::of(slot.scene, &visit);
     let folder = root.join("server");
     let log = folder.join("server.log");
     let mut server = open(&folder, worlds, slot.scene, &visit, inputs, &log)?;
-    let mut stage = Stage::new(root, number)?;
-    play(
-        &mut server,
-        &mut stage,
-        slot,
-        &visit,
-        &Timing::of(slot.scene),
-    )?;
+    stage.enter(Phase::Joining);
+    play(&mut server, &stage, slot, &visit, &timing)?;
+    stage.finish();
     println!("Stopping the server.");
     server.stop()
 }
@@ -291,7 +376,7 @@ pub fn serve(root: &Path, number: u16, worlds: &Path, inputs: &Inputs) -> Result
 /// Run one visit from the first connection to the end of its window.
 fn play(
     server: &mut Server,
-    stage: &mut Stage<'_>,
+    stage: &Stage,
     slot: Slot,
     visit: &Visit,
     timing: &Timing,
@@ -302,69 +387,79 @@ fn play(
     if let Some(task) = &rail.operator {
         println!("Operator · {task}");
     }
-    if rail.join {
-        connect(server, stage, slot.scene)?;
+    let start = if rail.join {
+        connect(server, stage, slot.scene)?
     } else {
-        wait_for(server, stage, Event::Joined)?;
+        wait_for(server, Event::Joined)?;
         println!("Joined. Loading for {} s.", timing.settle.as_secs());
-        settle(server, visit, timing, |server, pause| {
-            hold(server, stage, pause)
-        })?;
+        settle(server, visit, timing)?;
+        let warmup = Instant::now();
         server.run(&visit.warmup)?;
-        stage.enter(Phase::Warmup)?;
+        stage.enter(Phase::Warmup);
         let seconds = timing.warmup.as_secs();
         println!("Warming up for {seconds} s. Keep the client focused.");
-        hold(server, stage, timing.warmup)?;
-        stage.enter(Phase::Ready)?;
-        println!("Ready. Start `capture` for visit {}.", slot.number);
-        while !stage.requested() {
-            hold(server, stage, POLL)?;
+        hold(server, timing.warmup)?;
+        if let Some((selector, expected)) = visit.added {
+            server.tally(selector, expected)?;
         }
+        stage.enter(Phase::Ready);
+        println!("Ready. Start `capture` for visit {}.", slot.number);
+        let lasts = |expiry| warmup.elapsed() + timing.window + timing.tail < expiry;
+        while !stage.requested() {
+            ensure!(
+                timing.expiry.is_none_or(lasts),
+                "the scene would decay before its window ends. {AGAIN} and capture it sooner"
+            );
+            hold(server, POLL)?;
+        }
+        let (start, started_ms) = (Instant::now(), now_ms());
         server.run(&visit.start)?;
-        stage.enter(Phase::Running)?;
+        stage.run(started_ms);
         println!("Running.");
-    }
-    let start = Instant::now();
-    let mut left = false;
-    while start.elapsed() < timing.window && !left {
-        left = server.event(POLL)? == Some(Event::Left);
-        stage.beat()?;
+        start
+    };
+    while start.elapsed() < timing.window + timing.tail {
+        if server.event(POLL)? == Some(Event::Left) {
+            ensure!(
+                start.elapsed() >= timing.window,
+                "the client left during the window. {AGAIN}"
+            );
+            break;
+        }
     }
     Ok(())
 }
 
-/// Let `capture` start first, then the client connect.
-fn connect(server: &mut Server, stage: &mut Stage<'_>, scene: Scene) -> Result<()> {
+/// Let `capture` start first, then the client connect. Return when it did.
+fn connect(server: &mut Server, stage: &Stage, scene: Scene) -> Result<Instant> {
     if scene == Scene::WarmJoin {
         println!("Join once to fill the session caches, then leave.");
-        wait_for(server, stage, Event::Joined)?;
-        wait_for(server, stage, Event::Left)?;
+        wait_for(server, Event::Joined)?;
+        wait_for(server, Event::Left)?;
     }
     println!("Ready. Start `capture`, then connect.");
-    stage.enter(Phase::Ready)?;
-    loop {
-        match server.event(POLL)? {
-            Some(Event::Connected) => break,
-            _ if stage.requested() && stage.phase == Phase::Ready => {
-                println!("Connect now.");
-                stage.enter(Phase::Connect)?;
-            }
-            _ => stage.beat()?,
+    stage.enter(Phase::Ready);
+    let mut told = false;
+    while server.event(POLL)? != Some(Event::Connected) {
+        if !told && stage.requested() {
+            told = true;
+            println!("Connect now.");
+            stage.enter(Phase::Connect);
         }
     }
-    let start = Instant::now();
+    let (start, started_ms) = (Instant::now(), now_ms());
     ensure!(
         stage.requested(),
-        "the client connected before `capture` started. Serve the visit again"
+        "the client connected before `capture` started. {AGAIN}"
     );
-    stage.enter(Phase::Running)?;
-    wait_for(server, stage, Event::Joined)?;
+    stage.run(started_ms);
+    wait_for(server, Event::Joined)?;
     // Packets say nothing about the first visible frame, so this is no `join_ms`.
     println!(
         "The server spawned the player after {} ms. Measure join_ms on screen.",
         start.elapsed().as_millis()
     );
-    Ok(())
+    Ok(start)
 }
 
 #[cfg(test)]

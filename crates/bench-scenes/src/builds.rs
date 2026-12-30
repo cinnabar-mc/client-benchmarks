@@ -49,7 +49,8 @@ pub(crate) fn fuse() -> String {
     for x in array.min[0]..=array.max[0] {
         for y in array.min[1]..=array.max[1] {
             for z in array.min[2]..=array.max[2] {
-                text += &format!("\nsummon tnt {x}.5 {y} {z}.5");
+                let [x, z] = [x, z].map(|v| f64::from(v) + 0.5);
+                text += &format!("\nsummon tnt {x:.1} {y} {z:.1}");
             }
         }
     }
