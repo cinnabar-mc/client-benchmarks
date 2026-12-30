@@ -42,13 +42,19 @@ impl View {
     }
 }
 
-/// The blocks that a world's commands leave behind. Natural terrain counts as unknown.
+/// The blocks during a scene's visit. Natural terrain counts as unknown.
 struct Blocks(Vec<(Cuboid, String)>);
 
 impl Blocks {
-    fn of(world: &World) -> Self {
+    fn of(scene: Scene) -> Self {
+        let (world, visit) = (World::of(scene), Visit::of(scene, None, 60));
         let commands = world.build.iter().flat_map(|step| &step.commands);
-        Self(commands.filter_map(|command| parse(command)).collect())
+        Self(
+            commands
+                .chain(&visit.warmup)
+                .filter_map(|command| parse(command))
+                .collect(),
+        )
     }
     fn at(&self, p: [i32; 3]) -> Option<&str> {
         let point = Cuboid { min: p, max: p };
@@ -200,7 +206,7 @@ fn every_stage_shows_the_nearest_tower() {
             let point = [x + corner[0], f64::from(tower.deck) + corner[1], z];
             assert!(view.sees(point), "{}: {point:?}", scene.name());
         }
-        let blocks = Blocks::of(&World::of(scene));
+        let blocks = Blocks::of(scene);
         for part in tower.sight(census_eye(scene), 2) {
             assert!(blocks.is_air(&part), "{}: {part:?}", scene.name());
         }
@@ -241,7 +247,7 @@ fn every_actor_stands_in_view_and_shows_its_head_and_chest() {
     for (scene, columns) in [(Scene::Mobs500, 25), (Scene::Armor200, 20)] {
         let (view, places) = (View::of(scene), layout::standing(scene));
         assert_eq!(places.len(), usize::from(scene.rail().actors));
-        let blocks = Blocks::of(&World::of(scene));
+        let blocks = Blocks::of(scene);
         // The steepest line over all rows in front, as if each were a solid wall.
         let mut hidden_below = f64::MIN;
         for row in places.chunks(columns) {
@@ -367,7 +373,7 @@ fn stages_keep_the_sea_out() {
             .iter()
             .map(|c| c.split(' ').skip(1).flat_map(str::parse).collect())
             .collect();
-        let (floor, blocks) = (edge[0][1] - 1, Blocks::of(&world));
+        let (floor, blocks) = (edge[0][1] - 1, Blocks::of(scene));
         let least = |i: usize| edge.iter().map(|side| side[i]).min().unwrap();
         let most = |i: usize| edge.iter().map(|side| side[i]).max().unwrap();
         let ([x, z], [x1, z1]) = ([least(0), least(2)], [most(3), most(5)]);
@@ -408,7 +414,7 @@ fn stages_keep_the_sea_out() {
 fn cameras_keep_clear_of_blocks() {
     const CLEAR: f64 = 0.6;
     for scene in staged() {
-        let (rail, blocks) = (scene.rail(), Blocks::of(&World::of(scene)));
+        let (rail, blocks) = (scene.rail(), Blocks::of(scene));
         for step in 0..=600 {
             let t = f64::from(step) / 600.;
             let at = |i: usize, half: f64| {
@@ -515,6 +521,49 @@ fn visits_use_the_specified_poses_and_scripts() {
                 name.is_none_or(|name| known.contains(name)),
                 "{}: {line}",
                 scene.name()
+            );
+        }
+    }
+}
+
+/// The pinned server saves no block entity data, so a saved chest or banner would be invisible.
+#[test]
+fn chests_signs_and_banners_are_placed_during_the_visit() {
+    for &scene in Scene::ALL {
+        let commands = World::of(scene)
+            .build
+            .into_iter()
+            .flat_map(|step| step.commands);
+        let saved =
+            commands.filter(|c| [" chest", "_sign", "_banner"].iter().any(|b| c.contains(b)));
+        assert_eq!(saved.count(), 0, "{}", scene.name());
+    }
+    let placed = |scene, block: &str| {
+        let visit = Visit::of(scene, None, 60);
+        visit
+            .warmup
+            .iter()
+            .filter(|c| c.contains(block))
+            .cloned()
+            .collect::<HashSet<_>>()
+            .len()
+    };
+    for block in [" chest ", " standing_sign ", " standing_banner "] {
+        assert_eq!(placed(Scene::BlockEntities, block), 4 * 59, "{block}");
+    }
+    assert_eq!(placed(Scene::DenseBase, " chest "), 9 * 31);
+    // Everything stands on something.
+    for scene in [Scene::BlockEntities, Scene::DenseBase] {
+        let blocks = Blocks::of(scene);
+        for (part, _) in Visit::of(scene, None, 60)
+            .warmup
+            .iter()
+            .filter_map(|c| parse(c))
+        {
+            let [x, y, z] = part.min;
+            assert!(
+                !matches!(blocks.at([x, y - 1, z]), None | Some("air")),
+                "{part:?}"
             );
         }
     }

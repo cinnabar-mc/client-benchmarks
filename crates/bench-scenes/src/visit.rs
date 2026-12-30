@@ -106,6 +106,8 @@ impl Visit {
                 visit.warmup = vec![format!("function {on}")];
             }
             Scene::HudUi => visit.interface(),
+            Scene::BlockEntities => visit.warmup = crate::builds::gallery_blocks(),
+            Scene::DenseBase => visit.warmup = crate::builds::base_chests(),
             _ => {}
         }
         visit

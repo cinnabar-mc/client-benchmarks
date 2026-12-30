@@ -165,31 +165,46 @@ pub fn hud(world: &mut World) {
     world.pack.extend(pack::boss());
 }
 
-/// Rows of chests, signs and banners beside the rail, each second row one block higher.
+/// The place of a gallery row and the height of its feet. Each second row is one block higher.
+fn shelf(row: i32) -> (i32, i32) {
+    (
+        Scene::BlockEntities.rail().start[0] + 6 + 2 * row,
+        66 + row / 2,
+    )
+}
+const SHELVES: i32 = 12;
+
+/// Shelves beside the rail for the blocks of [`gallery_blocks`].
 pub fn gallery(world: &mut World) {
     let scene = Scene::BlockEntities;
     let [x, ..] = scene.rail().start;
     let (x, z) = ([x - 16, x + 48], [-48, 96]);
     stage(world, x, z, 65);
     world.sight(scene);
-    let mut commands = vec![];
-    for row in 0..12 {
-        let (at, feet) = (scene.rail().start[0] + 6 + 2 * row, 66 + row / 2);
-        if feet > 66 {
-            commands
-                .extend(Cuboid::new([at, at + 1], [66, feet - 1], [-36, 80]).fill("smooth_stone"));
-        }
-        // Leave a gap, so that chests never pair up. All of them face the rail.
-        for z in (-36..=80).step_by(2) {
-            let block = match row % 3 {
-                0 => "chest [\"minecraft:cardinal_direction\"=\"west\"]",
-                1 => "standing_sign [\"ground_sign_direction\"=4]",
-                _ => "standing_banner [\"ground_sign_direction\"=4]",
-            };
-            commands.push(set([at, feet, z + row % 2], block));
-        }
-    }
-    world.step(around(x, z), commands);
+    let shelves = (0..SHELVES).map(shelf).filter(|&(_, feet)| feet > 66);
+    let stone = shelves.flat_map(|(at, feet)| {
+        Cuboid::new([at, at + 1], [66, feet - 1], [-36, 81]).fill("smooth_stone")
+    });
+    let stone = stone.collect();
+    world.step(around(x, z), stone);
+}
+
+/// Rows of chests, signs and banners that face the rail. Place them while the client is connected:
+/// the pinned server saves no data for a block from `/setblock`, and without it clients cannot draw
+/// a chest or banner that they load with its chunk.
+pub(crate) fn gallery_blocks() -> Vec<String> {
+    let row = |row: i32| {
+        let (x, feet) = shelf(row);
+        let block = match row % 3 {
+            0 => "chest [\"minecraft:cardinal_direction\"=\"west\"]",
+            1 => "standing_sign [\"ground_sign_direction\"=4]",
+            _ => "standing_banner [\"ground_sign_direction\"=4]",
+        };
+        // Leave a gap, so that chests never pair up.
+        let places = (-36..=80).step_by(2);
+        places.map(move |z| set([x, feet, z + row % 2], block))
+    };
+    (0..SHELVES).flat_map(row).collect()
 }
 
 /// A sloping tunnel along the rail, from a lit chamber to a valley.
@@ -291,6 +306,20 @@ pub fn forest(world: &mut World) {
     world.step(around(x, z), lake);
 }
 
+/// The shelves of the storage hall.
+fn base_rows() -> impl Iterator<Item = i32> {
+    (16..=48).step_by(4)
+}
+
+/// Chests on top of the shelves. Place them during the visit, like [`gallery_blocks`].
+pub(crate) fn base_chests() -> Vec<String> {
+    let row = |z: i32| {
+        let chest = "chest [\"minecraft:cardinal_direction\"=\"north\"]";
+        (692..=752).step_by(2).map(move |x| set([x, 72, z], chest))
+    };
+    base_rows().flat_map(row).collect()
+}
+
 /// A storage hall and farms below the camera.
 pub fn base(world: &mut World) {
     let scene = Scene::DenseBase;
@@ -300,16 +329,10 @@ pub fn base(world: &mut World) {
     stage(world, x, z, floor);
     world.sight(scene);
     let mut hall = Cuboid::new([690, 754], [floor, floor], [12, 52]).fill("spruce_planks");
-    for row in (16..=48).step_by(4) {
+    for row in base_rows() {
         let line = |y: i32, block: &str| Cuboid::new([692, 752], [y, y], [row, row]).fill(block);
         hall.extend(line(floor + 1, "barrel [\"facing_direction\"=3]"));
         hall.extend(line(floor + 2, "bookshelf"));
-        for x in (692..=752).step_by(2) {
-            hall.push(set(
-                [x, floor + 3, row],
-                "chest [\"minecraft:cardinal_direction\"=\"north\"]",
-            ));
-        }
         for x in (693..=752).step_by(8) {
             hall.push(set([x, floor + 3, row], "lantern"));
             hall.push(set([x, floor + 1, row + 2], "furnace"));
