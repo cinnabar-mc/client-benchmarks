@@ -41,6 +41,8 @@ const POLL: Duration = Duration::from_millis(20);
 const BEAT: Duration = Duration::from_millis(500);
 /// A state older than this belongs to a stage that stopped.
 const STALE_MS: u64 = 5_000;
+/// The collector may start this much later than the scene.
+const LATE_MS: u64 = 500;
 /// Spaces fill every state up to this length, so that it covers the one before.
 const STATE_LEN: usize = 96;
 
@@ -148,7 +150,14 @@ pub fn begin(root: &Path, slot: Slot) -> Result<bool> {
             state.visit
         );
         match state.phase {
-            Phase::Running if requested => return Ok(true),
+            Phase::Running if requested => {
+                let late = now_ms().abs_diff(state.beat_ms);
+                ensure!(
+                    late < LATE_MS,
+                    "the scene started {late} ms before the collector. Serve the visit again"
+                );
+                return Ok(true);
+            }
             Phase::Running => bail!("this scene already ran. Serve the visit again"),
             Phase::Ready if !requested => {
                 fs::write(request_path(root), [])?;

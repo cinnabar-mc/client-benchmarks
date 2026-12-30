@@ -79,6 +79,30 @@ fn a_state_overwrites_the_last_one_because_replacing_a_file_can_wait_for_the_dis
 }
 
 #[test]
+fn a_capture_that_hears_of_the_scene_too_late_fails() {
+    let dir = root();
+    let mut stage = Stage::new(dir.path(), 3).unwrap();
+    stage.enter(Phase::Ready).unwrap();
+    std::thread::scope(|scope| {
+        let capture = scope.spawn(|| begin(dir.path(), slot(3)));
+        let start = Instant::now();
+        while !stage.requested() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(POLL);
+        }
+        // As if the disk had held this back for two seconds.
+        let late = State {
+            visit: 3,
+            phase: Phase::Running,
+            beat_ms: now_ms() - 2_000,
+        };
+        fs::write(state_path(dir.path()), serde_json::to_vec(&late).unwrap()).unwrap();
+        let error = capture.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("before the collector"), "{error}");
+    });
+}
+
+#[test]
 fn a_new_stage_forgets_an_old_request() {
     let dir = root();
     fs::write(request_path(dir.path()), []).unwrap();
